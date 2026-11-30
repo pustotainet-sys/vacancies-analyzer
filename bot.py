@@ -45,6 +45,7 @@ PERIOD_DEFAULT = int(os.environ.get("TREND_PERIOD_DAYS", "30"))
 ANALYZE_TOP_N = int(os.environ.get("ANALYZE_TOP_N", "200"))
 ONDEMAND_TOP_N = int(os.environ.get("ONDEMAND_TOP_N", "200"))
 VACS_LIST_N = int(os.environ.get("VACS_LIST_N", "12"))
+VACS_GROUP_PAGE_SIZE = 12
 DETAIL_THROTTLE = float(os.environ.get("DETAIL_THROTTLE", "0.2"))
 COLLECT_INTERVAL = int(float(os.environ.get("COLLECT_HOURS", "6")) * 3600)
 # сколько секунд снимок кастомного запроса считается свежим: пока свеж — /top читает
@@ -58,8 +59,7 @@ QUEUE_POLL_SEC = 2.0
 LLM_QUOTA_USER = int(os.environ.get("LLM_DAILY_QUOTA_USER", "5"))
 LLM_QUOTA_ADMIN = int(os.environ.get("LLM_DAILY_QUOTA_ADMIN", "50"))
 LLM_QUOTA_GLOBAL = int(os.environ.get("LLM_DAILY_QUOTA_GLOBAL", "100"))
-TRACK_LIMIT_USER = int(os.environ.get("TRACK_LIMIT_USER", "5"))
-TRACKED_MAX_TOTAL = int(os.environ.get("TRACKED_MAX_TOTAL", "40"))
+TRACK_SWEEP_BATCH = max(1, int(os.environ.get("TRACK_SWEEP_BATCH", "40")))
 # Подписки используют тот же интервал, что основной запрос; короткий опрос
 # расписания подхватывает новые фильтры без ожидания следующего шестичасового тика.
 TRACK_INTERVAL = COLLECT_INTERVAL
@@ -201,6 +201,8 @@ def render_top(res, state):
         extra = f"\nПоследняя ошибка: {le}" if le else ""
         return [f"Данные ещё не собраны.{extra}\nНажмите ⟳ Собрать сейчас."]
     snap = res["snapshot"]
+    if snap["vacancy_count"] == 0:
+        return ["По этому фильтру вакансий не найдено."]
     header = (f"Топ требований: {state['query_text']} / {_area_label(state['area'])}\n"
               f"Снимок: {snap['ts_msk']}; вакансий: {snap['vacancy_count']}")
     lines = []
@@ -235,8 +237,7 @@ def render_trend(res, state, title):
         since = res.get("have_since")
         s = f" (история с {since[:10]})" if since else ""
         return [f"Недостаточно истории для тренда{s}.\n"
-                "История копится только для отслеживаемых запросов — /track добавит "
-                "текущий, дальше снимки накопятся сами."]
+                "Следующие сборы по сохранённому фильтру заполнят историю автоматически."]
     if res.get("error") == "need_two_snapshots":
         return ["Нужно минимум два сбора. Пока есть только один — подождите следующего "
                 "или нажмите ⟳ Собрать сейчас."]
@@ -254,28 +255,60 @@ def _vac_url(row):
     return row.get("alternate_url") or f"https://hh.ru/vacancy/{row['vac_id']}"
 
 
-def _btn_label(i, row):
-    """Подпись кнопки-вакансии: номер, название, компания, дата (обрезано под кнопку)."""
-    title = row.get("name") or "—"
-    company = row.get("company") or "—"
-    if len(title) > 30:
-        title = title[:29] + "…"
-    if len(company) > 20:
-        company = company[:19] + "…"
-    date = (row.get("published_at") or "")[5:10]  # MM-DD
-    return f"{i}. {title} · {company} · {date}"
+def _vacancy_area(row):
+    return row.get("area") or "Регион не указан"
 
 
-def render_vacancies(rows, snap, state):
-    if not rows:
+def _short_button_label(text, limit):
+    return text[:limit - 1] + "…" if len(text) > limit else text
+
+
+def _btn_label(i, row, group_size=1):
+    title = _short_button_label(row.get("name") or "—", 30)
+    company = _short_button_label(row.get("company") or "—", 20)
+    if group_size > 1:
+        return f"{i}. {group_size} публ. · {title} · {company}"
+    area = _short_button_label(_vacancy_area(row), 20)
+    date = (row.get("published_at") or "")[5:10]
+    label = f"{i}. {area} · {title} · {company}"
+    return f"{label} · {date}" if date else label
+
+
+def _vacancy_list_button(i, group, run_id):
+    row = group[0]
+    vacancy_id = row["vac_id"]
+    if len(group) > 1:
+        last_page = (len(group) - 1) // VACS_GROUP_PAGE_SIZE
+        longest_callback = f"vacgp:{run_id}:{vacancy_id}:{last_page}"
+        if ":" not in vacancy_id and len(longest_callback.encode()) <= InlineKeyboardButton.MAX_CALLBACK_DATA:
+            return InlineKeyboardButton(_btn_label(i, row, len(group)),
+                                        callback_data=f"vacg:{run_id}:{vacancy_id}:0")
+    else:
+        callback = f"vac:{vacancy_id}"
+        if len(callback.encode()) <= InlineKeyboardButton.MAX_CALLBACK_DATA:
+            return InlineKeyboardButton(_btn_label(i, row), callback_data=callback)
+    return InlineKeyboardButton(_btn_label(i, row), url=_vac_url(row))
+
+
+def render_vacancies(groups, snap, state):
+    if snap["vacancy_count"] == 0:
+        return ["По этому фильтру вакансий не найдено."], main_kb()
+    if not groups:
         return [f"<pre>{_esc('В последнем снимке нет вакансий.')}</pre>"], None
     header = (f"Актуальные вакансии: {state['query_text']} / {_area_label(state['area'])}\n"
-              f"Снимок: {snap['ts_msk']} (показаны {len(rows)})\n"
-              f"Нажмите на вакансию — покажу подробности.")
-    kb_rows = [[InlineKeyboardButton(_btn_label(i, r), callback_data=f"vac:{r['vac_id']}")]
-               for i, r in enumerate(rows, 1)]
+              f"Снимок: {snap['ts_msk']} (позиций: {len(groups)})\n"
+              "Нажмите на позицию, чтобы открыть описание и ссылки.")
+    kb_rows = [[_vacancy_list_button(i, group, snap["run_id"])]
+               for i, group in enumerate(groups, 1)]
     kb_rows.append([InlineKeyboardButton("⬅️ Меню", callback_data="home")])
     return [f"<pre>{_esc(header)}</pre>"], InlineKeyboardMarkup(kb_rows)
+
+
+def _vacancy_description(row):
+    body = (row.get("description")
+            or " ".join(x for x in (row.get("snippet_req"), row.get("snippet_resp")) if x)
+            or "Подробного описания нет.")
+    return body[:2500] + "…" if len(body) > 2500 else body
 
 
 def render_vacancy_detail(row):
@@ -286,21 +319,45 @@ def render_vacancy_detail(row):
                       for k in json.loads(row["key_skills_json"])]
         except Exception:
             skills = []
-    body = (row.get("description")
-            or " ".join(x for x in (row.get("snippet_req"), row.get("snippet_resp")) if x)
-            or "Подробного описания нет.")
-    if len(body) > 2500:
-        body = body[:2500] + "…"
-    lines = [row["name"], f"{row.get('company') or '—'} · {_fmt_date(row['published_at'])}", ""]
+    lines = [row.get("name") or "—",
+             f"{row.get('company') or '—'} · {_vacancy_area(row)} · {_fmt_date(row['published_at'])}",
+             ""]
     if skills:
         lines.append("Навыки: " + ", ".join(skills))
         lines.append("")
-    lines.append(body)
+    lines.append(_vacancy_description(row))
     kb = InlineKeyboardMarkup([
         [InlineKeyboardButton("🔗 Открыть на hh.ru", url=_vac_url(row))],
         [InlineKeyboardButton("⬅️ К списку", callback_data="vacs")],
     ])
     return _chunk(lines, ""), kb
+
+
+def _vacancy_group_keyboard(group, run_id, page):
+    start = page * VACS_GROUP_PAGE_SIZE
+    end = start + VACS_GROUP_PAGE_SIZE
+    rows = [
+        [InlineKeyboardButton(f"{i}. {_short_button_label(_vacancy_area(row), 40)} · "
+                              f"{_fmt_date(row['published_at'])}", url=_vac_url(row))]
+        for i, row in enumerate(group[start:end], start + 1)
+    ]
+    page_callback = f"vacgp:{run_id}:{group[0]['vac_id']}"
+    navigation = []
+    if page > 0:
+        navigation.append(InlineKeyboardButton("⬅️ Предыдущие", callback_data=f"{page_callback}:{page - 1}"))
+    if end < len(group):
+        navigation.append(InlineKeyboardButton("Следующие ➡️", callback_data=f"{page_callback}:{page + 1}"))
+    if navigation:
+        rows.append(navigation)
+    rows.append([InlineKeyboardButton("⬅️ К списку", callback_data="vacs")])
+    return InlineKeyboardMarkup(rows)
+
+
+def render_vacancy_group(group, run_id):
+    row = group[0]
+    lines = [row["name"], row["company"], "", _vacancy_description(row), "",
+             f"Публикаций на hh.ru: {len(group)}"]
+    return _chunk(lines, ""), _vacancy_group_keyboard(group, run_id, 0)
 
 
 # --- клавиатуры --------------------------------------------------------------
@@ -325,14 +382,14 @@ REPLY_ACTIONS = {
     "🔁 Изменения": "diff",
     "⚙️ Фильтры": "flt",
     "⟳ Обновить": "collect",
-    "📌 Отслеживать": "track",
     "ℹ️ Статус": "status",
 }
 REPLY_LAYOUT = [["📊 Топ", "📋 Вакансии"],
                 ["📈 Тренд", "🔁 Изменения"],
                 ["⚙️ Фильтры", "⟳ Обновить"],
-                ["📌 Отслеживать", "ℹ️ Статус"]]
+                ["ℹ️ Статус"]]
 ADMIN_BUTTON = "🛠 Админ"
+LEGACY_TRACK_BUTTON = "📌 Отслеживать"
 REPLY_ACTIONS[ADMIN_BUTTON] = "admin"  # кнопка видна только админам, но фильтр общий
 
 
@@ -363,9 +420,8 @@ def _resolve_saved_filter(saved_filters, callback_data):
     return (query, area) if token == _saved_filter_token(query, area) else None
 
 
-def filter_kb(state, tracked=False, saved_filters=(), tracked_filters=()):
+def filter_kb(state, saved_filters=()):
     a, p, n, q = state["area"], state["period_days"], state["top_n"], state["query_text"]
-    track_label = "📌 Отслеживается — снять" if tracked else "📌 Отслеживать этот запрос"
     current_saved = (q, str(a)) in saved_filters
     query_row = []
     if current_saved:
@@ -384,25 +440,19 @@ def filter_kb(state, tracked=False, saved_filters=(), tracked_filters=()):
     if query_row:
         rows.insert(3, query_row)
     for index, (query, area) in enumerate(saved_filters):
-        pin = "📌 " if (query, str(area)) in tracked_filters else ""
-        label = f"{pin}{query} / {_area_label(area)}"
+        label = f"{query} / {_area_label(area)}"
         if q == query and str(a) == str(area):
             label = "• " + label
         rows.append([InlineKeyboardButton(
             label[:60], callback_data=f"saved:{index}:{_saved_filter_token(query, area)}")])
     if current_saved:
-        rows.extend([[InlineKeyboardButton(track_label, callback_data="track")],
-                     [InlineKeyboardButton("🗑 Удалить текущий фильтр", callback_data="delete_filter")]])
+        rows.append([InlineKeyboardButton("🗑 Удалить текущий фильтр", callback_data="delete_filter")])
     rows.append([InlineKeyboardButton("⬅️ Назад", callback_data="home")])
     return InlineKeyboardMarkup(rows)
 
 
 def _filter_kb(context, chat_id, state):
-    conn = _conn(context)
-    saved = storage.user_saved_filters(conn, chat_id)
-    tracked = jobs.user_tracked(conn, chat_id)
-    active = (state["query_text"], str(state["area"])) in tracked
-    return filter_kb(state, active, saved, tracked)
+    return filter_kb(state, storage.user_saved_filters(_conn(context), chat_id))
 
 
 def _edit_area_kb():
@@ -413,21 +463,18 @@ def _edit_area_kb():
     ])
 
 
+def _automatic_collect_mode():
+    return "llm" if llm.available() else "basic"
+
+
 def _rename_saved_filter(context, chat_id, old_query, old_area, new_query, new_area):
-    conn = _conn(context)
-    was_tracked = (old_query, str(old_area)) in jobs.user_tracked(conn, chat_id)
-    if was_tracked and not jobs.is_tracked(conn, new_query, new_area):
-        old_subscribers = jobs.subscribers(conn, old_query, old_area)
-        source_remains = (len(old_subscribers) > 1 or
-                          (old_query == DEFAULT_QUERY and str(old_area) == str(DEFAULT_AREA)))
-        if source_remains and jobs.tracked_count(conn) >= TRACKED_MAX_TOTAL:
-            return "limit"
-    status = storage.rename_filter(conn, chat_id, old_query, old_area, new_query, new_area)
-    if status == "renamed" and was_tracked:
-        latest = storage.latest_ok_snapshot(conn, new_query, new_area)
-        if not latest or _snapshot_age(latest) >= COLLECT_INTERVAL:
-            jobs.enqueue(conn, "collect", new_query, new_area, ANALYZE_TOP_N, None, None)
-            _wake_workers(context)
+    status = jobs.rename_filter_and_enqueue(
+        _conn(context), chat_id, old_query, old_area, new_query, new_area,
+        ANALYZE_TOP_N, _automatic_collect_mode(),
+        global_limit=LLM_QUOTA_GLOBAL,
+    )
+    if status == "renamed":
+        _wake_workers(context)
     return status
 
 
@@ -443,10 +490,7 @@ def _change_selected_area(context, chat_id, new_area):
             storage.set_chat_state(conn, chat_id, area=new_area)
             return "selected"
         return _rename_saved_filter(context, chat_id, query, old_area, query, new_area)
-    storage.set_chat_state(conn, chat_id, area=new_area)
-    if query:
-        storage.save_filter(conn, chat_id, query, new_area)
-        return "created"
+    storage.set_chat_state(conn, chat_id, area=new_area, query_text="")
     return "selected"
 
 
@@ -473,9 +517,9 @@ def _select_remaining_filter(context, chat_id):
     storage.set_chat_state(conn, chat_id, query_text=query, area=area)
 
 
-MENU_TEXT = ("Анализ требований вакансий hh.ru.\n"
-             "Выберите действие:")
 FILTER_TEXT = "Фильтры анализа (• — выбрано). Если список пуст, создайте запрос:"
+FIRST_FILTER_PROMPT = ("Давайте настроим новый фильтр для поиска вакансий. "
+                       "Напишите следующим сообщением ключевые слова для поиска вакансий")
 
 
 # --- доступ к соединению -----------------------------------------------------
@@ -485,6 +529,25 @@ def _conn(context):
 
 def _state(context, chat_id):
     return storage.get_chat_state(_conn(context), chat_id, STATE_DEFAULTS)
+
+
+async def _save_and_collect_filter(context, chat_id, query_text):
+    area = str(_state(context, chat_id)["area"])
+    queued = jobs.save_filter_and_enqueue(
+        _conn(context), chat_id, query_text, area, _top_n_for(query_text, area),
+        _automatic_collect_mode(), global_limit=LLM_QUOTA_GLOBAL,
+    )
+    label = f"«{query_text}» / {_area_label(area)}"
+    if queued is None:
+        await _send_with_reply_keyboard(context, chat_id, f"Выбран сохранённый фильтр {label}.")
+        return
+    try:
+        await _send_with_reply_keyboard(
+            context, chat_id, f"Фильтр {label} сохранён. Сбор вакансий и анализ требований "
+                              "поставлены в очередь. Сообщу, когда результат будет готов.",
+        )
+    finally:
+        _wake_workers(context)
 
 
 async def _send_messages(bot, chat_id, messages, keyboard=None):
@@ -506,23 +569,20 @@ HELP = (
     "⟳ Загрузить свежие (кнопка) или /refresh — скачать свежие вакансии и пересчитать\n"
     "🧠 Проанализировать заново (LLM) — пересчитать топ по уже загруженным, без hh\n"
     "/reanalyze_llm, /reanalyze_basic — то же командой (LLM или по словарю)\n"
-    "📌 /track — собирать выбранный фильтр каждые 6 часов и получать изменения топа,\n"
-    "/untrack, /tracked — снять отслеживание и посмотреть список\n\n"
+    "По сохранённым фильтрам бот автоматически обновляет вакансии и сообщает об изменениях топа.\n\n"
     "Сборы идут через общую очередь: если запрос уже считается для кого-то другого, "
     "вы просто подпишетесь на его результат."
 )
 
 
-async def _reset_and_menu(context, chat_id, text):
-    """Показать справку с нижней клавиатурой и следом inline-меню."""
+async def _send_with_reply_keyboard(context, chat_id, text):
     await context.bot.send_message(chat_id, text, reply_markup=reply_kb(chat_id))
-    await context.bot.send_message(chat_id, MENU_TEXT, reply_markup=main_kb())
 
 
 async def cmd_help(update, context):
     if not await _pass(update, context):
         return
-    await _reset_and_menu(context, update.effective_chat.id, HELP)
+    await _send_with_reply_keyboard(context, update.effective_chat.id, HELP)
 
 
 async def cmd_top(update, context):
@@ -592,7 +652,7 @@ async def cmd_status(update, context):
             latest_times = ([datetime.fromisoformat(snapshot["ts_utc"])] if snapshot else [])
             if finished:
                 latest_times.append(datetime.fromisoformat(finished))
-            if jobs.has_active(conn, "collect", query, area, None):
+            if jobs.collect_status(conn, query, area) in ("queued", "running"):
                 schedule = "сбор в очереди или в работе"
             elif latest_times:
                 due = (max(latest_times) + timedelta(seconds=TRACK_INTERVAL)).astimezone(
@@ -602,9 +662,9 @@ async def cmd_status(update, context):
                 schedule = "первый сбор ожидается"
             lines.append(f"• {query} / {_area_label(area)} — {schedule}")
     else:
-        lines.append("Отслеживаемых запросов нет — /track добавит текущий.")
+        lines.append("Сохранённых фильтров пока нет.")
     lines.append(f"Очередь: {queued} ждут, {running} в работе.")
-    lines.append(f"Лимит LLM на сегодня: осталось {left_user} из {user_limit}.")
+    lines.append(f"Лимит ручных LLM-анализов на сегодня: осталось {left_user} из {user_limit}.")
     if last and last["status"] == "error":
         lines.append(f"⚠️ Последний сбор с ошибкой: {last['error']}")
     if left_global == 0:
@@ -615,9 +675,9 @@ async def cmd_status(update, context):
             providers.append("Gemini API: " + ", ".join(llm.gemini_models()))
         if llm.api_key():
             providers.append("OpenRouter: " + ", ".join(llm.models()))
-        lines.append(f"LLM режим: {os.environ.get('LLM_MODE', 'auto')}; "
+        lines.append(f"Режим ручного сбора: {os.environ.get('LLM_MODE', 'auto')}; "
                      + ("; ".join(providers) or "нет ключей (GEMINI/OPENROUTER)"))
-    await context.bot.send_message(cid, "\n".join(lines), reply_markup=main_kb())
+    await _send_messages(context.bot, cid, _chunk(lines, ""), main_kb())
 
 
 def _top_n_for(query_text, area):
@@ -642,8 +702,15 @@ async def _submit(context, chat_id, kind, query_text, area, mode=None, announce=
         await context.bot.send_message(chat_id, "Сначала создайте фильтр: ⚙️ Фильтры → ➕ Новый запрос.")
         return False
     conn = _conn(context)
+    what = f"{query_text} / {_area_label(area)}"
+    if kind == "collect" and jobs.join_active_collect(conn, query_text, area, chat_id):
+        if announce:
+            await context.bot.send_message(
+                chat_id, f"Этот запрос уже считается ({what}) — пришлю результат, как будет готов.")
+        return True
     effective = (mode or os.environ.get("LLM_MODE", "auto")).lower()
     wants_llm = effective in ("llm", "auto") and llm.available()
+    limited_by_budget = False
     if wants_llm and not jobs.has_active(conn, kind, query_text, area, mode):
         user_limit = _llm_quota_for(chat_id)
         verdict = storage.try_spend_llm_quota(conn, chat_id, user_limit, LLM_QUOTA_GLOBAL)
@@ -655,15 +722,16 @@ async def _submit(context, chat_id, kind, query_text, area, mode=None, announce=
             return False
         if verdict == "global_exceeded":
             mode = "basic"
-            await context.bot.send_message(
-                chat_id, "Общий дневной лимит LLM исчерпан — посчитаю по словарю "
-                         "(быстрее, чуть грубее).")
+            limited_by_budget = True
     top_n = _top_n_for(query_text, area)
     job_id, deduped, pos = jobs.enqueue(conn, kind, query_text, area, top_n, mode, chat_id)
     _wake_workers(context)
+    if limited_by_budget:
+        await context.bot.send_message(
+            chat_id, "Общий дневной лимит LLM исчерпан — посчитаю по словарю "
+                     "(быстрее, чуть грубее).")
     if not announce:
         return True
-    what = f"{query_text} / {_area_label(area)}"
     if deduped:
         await context.bot.send_message(
             chat_id, f"Этот запрос уже считается ({what}) — пришлю результат, как будет готов.")
@@ -718,59 +786,14 @@ async def cmd_collect(update, context):
     await _submit(context, cid, "collect", DEFAULT_QUERY, DEFAULT_AREA)
 
 
-# --- подписки на запрос (история и тренды) -----------------------------------
-async def _do_track(context, chat_id):
-    """Переключить отслеживание активного запроса: снять, если уже стоит."""
-    conn = _conn(context)
-    st = _state(context, chat_id)
-    query, area = st["query_text"], str(st["area"])
-    if not query:
-        await context.bot.send_message(chat_id, "Сначала создайте фильтр: ⚙️ Фильтры → ➕ Новый запрос.")
-        return
-    mine = [(q, str(a)) for q, a in jobs.user_tracked(conn, chat_id)]
-    if (query, area) in mine:
-        jobs.untrack(conn, query, area, chat_id)
-        await context.bot.send_message(
-            chat_id, f"Больше не отслеживаю: {query} / {_area_label(area)}.")
-        return
-    if len(mine) >= TRACK_LIMIT_USER:
-        await context.bot.send_message(
-            chat_id, f"Можно отслеживать не больше {TRACK_LIMIT_USER} запросов. "
-                     f"Снимите лишний: /tracked покажет список.")
-        return
-    if not jobs.is_tracked(conn, query, area) and jobs.tracked_count(conn) >= TRACKED_MAX_TOTAL:
-        await context.bot.send_message(
-            chat_id, "Достигнут общий предел отслеживаемых запросов — "
-                     "фоновый сбор больше не потянет. Попробуйте позже.")
-        return
-    jobs.track(conn, query, area, chat_id)
-    storage.save_filter(conn, chat_id, query, area)
-    latest = storage.latest_ok_snapshot(conn, query, area)
-    if not latest or _snapshot_age(latest) >= COLLECT_INTERVAL:
-        jobs.enqueue(conn, "collect", query, area, ANALYZE_TOP_N, None, None)
-        _wake_workers(context)
-    await context.bot.send_message(
-        chat_id, f"Отслеживаю: {query} / {_area_label(area)}. Раз в "
-                 f"{TRACK_INTERVAL/3600:g} ч буду собирать снимок с LLM и сообщать "
-                 "об изменениях топа — через пару сборов "
-                 f"заработают «Тренд» и «Что изменилось».")
-
-
-async def cmd_track(update, context):
+async def cmd_legacy_track(update, context):
     if not await _pass(update, context):
         return
-    await _do_track(context, update.effective_chat.id)
+    await _show_automatic_tracking(context, update.effective_chat.id)
 
 
-async def cmd_untrack(update, context):
-    if not await _pass(update, context):
-        return
-    cid = update.effective_chat.id
-    st = _state(context, cid)
-    if jobs.untrack(_conn(context), st["query_text"], str(st["area"]), cid):
-        await context.bot.send_message(cid, "Снято с отслеживания.")
-    else:
-        await context.bot.send_message(cid, "Текущий запрос и не отслеживался.")
+async def _show_automatic_tracking(context, chat_id):
+    await _send_with_reply_keyboard(context, chat_id, "Сохранённые фильтры отслеживаются автоматически.")
 
 
 async def cmd_tracked(update, context):
@@ -779,12 +802,10 @@ async def cmd_tracked(update, context):
     cid = update.effective_chat.id
     mine = jobs.user_tracked(_conn(context), cid)
     if not mine:
-        await context.bot.send_message(
-            cid, "Вы ничего не отслеживаете. /track — добавить текущий запрос.")
+        await context.bot.send_message(cid, "Сохранённых фильтров пока нет.")
         return
     lines = [f"• {q} / {_area_label(a)}" for q, a in mine]
-    await context.bot.send_message(
-        cid, f"Отслеживаемые запросы ({len(mine)}/{TRACK_LIMIT_USER}):\n" + "\n".join(lines))
+    await _send_messages(context.bot, cid, _chunk(lines, f"Сохранённые фильтры ({len(mine)})"))
 
 
 async def cmd_dict(update, context):
@@ -818,7 +839,7 @@ async def unknown(update, context):
     cid = update.effective_chat.id
     if _gate(context, cid) != "active":
         return
-    await _reset_and_menu(context, cid, "Не понял. Пользуйтесь кнопками ниже или /help.")
+    await _send_with_reply_keyboard(context, cid, "Не понял. Пользуйтесь кнопками ниже или /help.")
 
 
 async def on_reply_button(update, context):
@@ -826,7 +847,11 @@ async def on_reply_button(update, context):
     if not await _pass(update, context):
         return
     cid = update.effective_chat.id
-    action = REPLY_ACTIONS.get((update.message.text or "").strip())
+    button_text = (update.message.text or "").strip()
+    if button_text == LEGACY_TRACK_BUTTON:
+        await _show_automatic_tracking(context, cid)
+        return
+    action = REPLY_ACTIONS.get(button_text)
     if action == "top":
         await _do_top(context, cid)
     elif action == "vacs":
@@ -836,8 +861,6 @@ async def on_reply_button(update, context):
     elif action == "collect":
         st = _state(context, cid)
         await _submit(context, cid, "collect", st["query_text"], st["area"])
-    elif action == "track":
-        await _do_track(context, cid)
     elif action == "status":
         await cmd_status(update, context)
     elif action == "flt":
@@ -852,40 +875,46 @@ async def on_reply_button(update, context):
 
 
 # --- ядро действий -----------------------------------------------------------
-def _snapshot_age(row):
-    """Возраст ok-снимка в секундах (None, если снимка нет)."""
-    if not row:
-        return None
-    return (datetime.now(timezone.utc) - datetime.fromisoformat(row["ts_utc"])).total_seconds()
+def _snapshot_age(snapshot):
+    return (datetime.now(timezone.utc) - datetime.fromisoformat(snapshot["ts_utc"])).total_seconds()
 
 
 async def _ensure_snapshot(context, chat_id, st):
-    """Подготовить данные к показу, никогда не заставляя пользователя ждать.
-
-    Свежий снимок — отдаём как есть. Устаревший — отдаём немедленно, а обновление
-    ставим в очередь и дошлём. Снимка нет — ставим в очередь и говорить показывать
-    нечего. Возвращает True, если что-то уже можно показать.
-    """
-    if not st["query_text"]:
-        await context.bot.send_message(chat_id, "Сначала создайте фильтр: ⚙️ Фильтры → ➕ Новый запрос.")
-        return False
+    """Вернуть снимок выбранного фильтра или объяснить, почему данных пока нет."""
     conn = _conn(context)
-    snap = storage.latest_ok_snapshot(conn, st["query_text"], st["area"])
-    age = _snapshot_age(snap)
-    if age is not None and age < CUSTOM_FRESH_SECONDS:
-        return True
-    if age is None:
-        await _submit(context, chat_id, "collect", st["query_text"], st["area"])
-        return False
-    await _submit(context, chat_id, "collect", st["query_text"], st["area"], announce=False)
-    await context.bot.send_message(
-        chat_id, f"Показываю данные от {snap['ts_msk']}, свежие уже собираю — пришлю.")
-    return True
+    query, area = st["query_text"], str(st["area"])
+    if not query or (query, area) not in storage.user_saved_filters(conn, chat_id):
+        keyboard = InlineKeyboardMarkup([
+            [InlineKeyboardButton("➕ Новый запрос", callback_data="text:custom")],
+        ])
+        await context.bot.send_message(chat_id, "Сначала создайте фильтр для поиска вакансий.",
+                                       reply_markup=keyboard)
+        return None
+    snapshot = storage.latest_ok_snapshot(conn, query, area)
+    if snapshot is None:
+        status = jobs.collect_status(conn, query, area)
+        if status == "done":
+            # Воркер мог закончить сбор между чтением снимка и статуса задачи.
+            snapshot = storage.latest_ok_snapshot(conn, query, area)
+        if snapshot is None:
+            if status in ("queued", "running"):
+                message = "Первый сбор ещё не завершён, результаты появятся после анализа вакансий."
+            elif status == "error":
+                message = "Не удалось собрать вакансии по этому фильтру. Нажмите «⟳ Обновить», чтобы повторить."
+            else:
+                message = "По этому фильтру ещё нет данных. Нажмите «⟳ Обновить», чтобы запустить сбор."
+            await context.bot.send_message(chat_id, message)
+            return None
+    if _snapshot_age(snapshot) >= CUSTOM_FRESH_SECONDS:
+        if await _submit(context, chat_id, "collect", query, area, announce=False):
+            await context.bot.send_message(
+                chat_id, f"Показываю данные от {snapshot['ts_msk']}, свежие уже собираю — пришлю.")
+    return snapshot
 
 
 async def _do_top(context, chat_id):
     st = _state(context, chat_id)
-    if not await _ensure_snapshot(context, chat_id, st):
+    if await _ensure_snapshot(context, chat_id, st) is None:
         return
     res = analysis.current_top(_conn(context), st["query_text"], st["area"], st["top_n"])
     await _send_messages(context.bot, chat_id, render_top(res, st), main_kb())
@@ -893,16 +922,11 @@ async def _do_top(context, chat_id):
 
 async def _do_vacancies(context, chat_id):
     st = _state(context, chat_id)
-    if not await _ensure_snapshot(context, chat_id, st):
+    snapshot = await _ensure_snapshot(context, chat_id, st)
+    if snapshot is None:
         return
-    conn = _conn(context)
-    L = storage.latest_ok_snapshot(conn, st["query_text"], st["area"])
-    if not L:
-        await _send_messages(context.bot, chat_id,
-                             ["Данные ещё не собраны. Нажмите ⟳ Собрать сейчас."], main_kb())
-        return
-    rows = storage.snapshot_vacancies(conn, L["run_id"], VACS_LIST_N)
-    msgs, kb = render_vacancies(rows, dict(L), st)
+    groups = storage.snapshot_vacancy_groups(_conn(context), snapshot["run_id"], VACS_LIST_N)
+    msgs, kb = render_vacancies(groups, snapshot, st)
     await _send_messages(context.bot, chat_id, msgs, kb)
 
 
@@ -913,6 +937,34 @@ async def _do_vacancy_detail(context, chat_id, vac_id):
             chat_id, "Вакансия не найдена (снимок мог обновиться).", reply_markup=main_kb())
         return
     msgs, kb = render_vacancy_detail(row)
+    await _send_messages(context.bot, chat_id, msgs, kb)
+
+
+async def _do_vacancy_group(context, chat_id, callback_query):
+    group = []
+    page = 0
+    data = callback_query.data
+    if len(data.encode()) <= InlineKeyboardButton.MAX_CALLBACK_DATA:
+        try:
+            action, run_id_text, vacancy_id, page_text = data.split(":")
+            if (run_id_text.isascii() and run_id_text.isdecimal()
+                    and page_text.isascii() and page_text.isdecimal() and vacancy_id):
+                run_id, page = int(run_id_text), int(page_text)
+                group = storage.snapshot_vacancy_group(_conn(context), run_id, vacancy_id)
+        except (ValueError, OverflowError):
+            pass
+    if not group or page * VACS_GROUP_PAGE_SIZE >= len(group):
+        await context.bot.send_message(
+            chat_id, "Публикации недоступны. Откройте список вакансий заново.", reply_markup=main_kb())
+        return
+    if action == "vacgp":
+        await callback_query.edit_message_reply_markup(
+            reply_markup=_vacancy_group_keyboard(group, run_id, page))
+        return
+    if len(group) == 1:
+        msgs, kb = render_vacancy_detail(group[0])
+    else:
+        msgs, kb = render_vacancy_group(group, run_id)
     await _send_messages(context.bot, chat_id, msgs, kb)
 
 
@@ -949,6 +1001,8 @@ async def on_callback(update, context):
         await _do_vacancies(context, cid)
     elif data.startswith("vac:"):
         await _do_vacancy_detail(context, cid, data.split(":", 1)[1])
+    elif data.startswith(("vacg:", "vacgp:")):
+        await _do_vacancy_group(context, cid, q)
     elif data == "trend":
         await _do_trend(context, cid, kind="trend")
     elif data == "diff":
@@ -959,7 +1013,6 @@ async def on_callback(update, context):
     elif data == "re_llm":
         await _reanalyze_active(context, cid, mode="llm")
     elif data == "track":
-        await _do_track(context, cid)
         st = _state(context, cid)
         await q.edit_message_reply_markup(reply_markup=_filter_kb(context, cid, st))
     elif data.startswith("adm:"):
@@ -969,7 +1022,11 @@ async def on_callback(update, context):
         await q.edit_message_text(FILTER_TEXT,
                                   reply_markup=_filter_kb(context, cid, st))
     elif data == "home":
-        await q.edit_message_text(MENU_TEXT, reply_markup=main_kb())
+        st = _state(context, cid)
+        query, area = st["query_text"], _area_label(st["area"])
+        text = (f"Активный фильтр: «{query}» / {area}" if query
+                else "Сначала заведите фильтр для вакансий.")
+        await q.edit_message_text(text, reply_markup=main_kb())
     elif data.startswith("saved:"):
         saved = storage.user_saved_filters(_conn(context), cid)
         pair = _resolve_saved_filter(saved, data)
@@ -984,7 +1041,6 @@ async def on_callback(update, context):
         st = _state(context, cid)
         conn = _conn(context)
         query, area = st["query_text"], str(st["area"])
-        jobs.untrack(conn, query, area, cid)
         storage.delete_filter(conn, cid, query, area)
         _select_remaining_filter(context, cid)
         st = _state(context, cid)
@@ -1005,9 +1061,8 @@ async def on_callback(update, context):
             return
         status = _rename_saved_filter(context, cid, st["query_text"], st["area"],
                                       st["query_text"], new_area)
-        if status in ("exists", "limit", "missing"):
+        if status in ("exists", "missing"):
             messages = {"exists": "Такой фильтр уже сохранён.",
-                        "limit": "Достигнут общий лимит отслеживаемых фильтров.",
                         "missing": "Фильтр уже удалён."}
             await context.bot.send_message(cid, messages[status])
         st = _state(context, cid)
@@ -1026,11 +1081,7 @@ async def on_callback(update, context):
             if val not in ("all", "113"):
                 await context.bot.send_message(cid, "Теперь доступны регионы: Весь мир и Россия.")
                 return
-            status = _change_selected_area(context, cid, val)
-            if status == "limit":
-                await context.bot.send_message(
-                    cid, "Достигнут общий лимит отслеживаемых фильтров.")
-                return
+            _change_selected_area(context, cid, val)
         st = _state(context, cid)
         await q.edit_message_reply_markup(reply_markup=_filter_kb(context, cid, st))
 
@@ -1039,6 +1090,9 @@ async def on_callback(update, context):
 async def ask_custom(update, context):
     q = update.callback_query
     await q.answer()
+    if not await _pass(update, context):
+        return ConversationHandler.END
+    context.user_data.pop("editing_filter", None)
     await q.message.reply_text("Отправьте поисковый запрос (например: golang backend). "
                                "/cancel — отмена.")
     return AWAIT_TEXT
@@ -1046,8 +1100,11 @@ async def ask_custom(update, context):
 
 async def ask_edit_filter(update, context):
     q = update.callback_query
-    await q.answer()
     cid = q.message.chat.id
+    if _gate(context, cid) != "active":
+        await q.answer("Доступ по приглашению — отправьте /start.", show_alert=True)
+        return ConversationHandler.END
+    await q.answer()
     st = _state(context, cid)
     pair = (st["query_text"], str(st["area"]))
     if pair not in storage.user_saved_filters(_conn(context), cid):
@@ -1060,21 +1117,20 @@ async def ask_edit_filter(update, context):
 
 
 async def save_custom(update, context):
+    if not await _pass(update, context):
+        return ConversationHandler.END
     cid = update.effective_chat.id
     text = norm_query(update.message.text)
     if not text:
-        await update.message.reply_text("Пустой запрос — оставил прежний.",
-                                        reply_markup=main_kb())
-        return ConversationHandler.END
-    storage.set_chat_state(_conn(context), cid, query_text=text)
-    storage.save_filter(_conn(context), cid, text, _state(context, cid)["area"])
-    await update.message.reply_text(
-        f"Запрос установлен: «{text}». Историю по нему можно копить командой /track.",
-        reply_markup=main_kb())
+        await update.message.reply_text("Напишите ключевые слова для поиска вакансий или /cancel.")
+        return AWAIT_TEXT
+    await _save_and_collect_filter(context, cid, text)
     return ConversationHandler.END
 
 
 async def save_edit_filter(update, context):
+    if not await _pass(update, context):
+        return ConversationHandler.END
     cid = update.effective_chat.id
     pair = context.user_data.get("editing_filter")
     if pair is None:
@@ -1089,38 +1145,45 @@ async def save_edit_filter(update, context):
     if status == "exists":
         await update.message.reply_text("Такой фильтр уже есть. Пришлите другой запрос или /cancel.")
         return AWAIT_EDIT
-    if status == "limit":
-        await update.message.reply_text("Достигнут общий лимит отслеживаемых фильтров.")
-        return AWAIT_EDIT
     context.user_data.pop("editing_filter", None)
     if status == "missing":
         await update.message.reply_text("Фильтр уже удалён. Откройте список заново.",
                                         reply_markup=main_kb())
-    else:
+    elif status == "renamed":
         await update.message.reply_text(
             f"Фильтр исправлен: «{text}» / {_area_label(area)}. "
-            "Если отслеживание было включено, оно перенесено на новый запрос. "
-            "История прежнего запроса осталась отдельно.",
+            "Сбор вакансий по новому фильтру поставлен в очередь.",
             reply_markup=main_kb())
+    else:
+        await update.message.reply_text("Ключевые слова остались прежними.",
+                                        reply_markup=main_kb())
     return ConversationHandler.END
 
 
 async def cancel_custom(update, context):
     context.user_data.pop("editing_filter", None)
-    await update.message.reply_text("Отменено.", reply_markup=main_kb())
+    if await _pass(update, context):
+        await _send_with_reply_keyboard(context, update.effective_chat.id, "Настройка фильтра отменена.")
     return ConversationHandler.END
 
 
 # --- ConversationHandler: регистрация по инвайт-коду -------------------------
 async def cmd_start(update, context):
     cid = update.effective_chat.id
+    context.user_data.pop("editing_filter", None)
     status = _gate(context, cid)
     if status == "banned":
         await update.message.reply_text("Доступ закрыт.")
         return ConversationHandler.END
     if status == "active":
-        _state(context, cid)
-        await _reset_and_menu(context, cid, HELP)
+        saved = storage.user_saved_filters(_conn(context), cid)
+        if not saved:
+            await update.message.reply_text(FIRST_FILTER_PROMPT)
+            return AWAIT_TEXT
+        state = _state(context, cid)
+        if (state["query_text"], str(state["area"])) not in saved:
+            _select_remaining_filter(context, cid)
+        await _send_with_reply_keyboard(context, cid, HELP)
         return ConversationHandler.END
     await update.message.reply_text(NEED_INVITE)
     return AWAIT_INVITE
@@ -1143,9 +1206,8 @@ async def save_invite(update, context):
                                         "попросите у того, кто вас пригласил.")
         return AWAIT_INVITE
     _drop_gate_cache(context, cid)
-    _state(context, cid)
-    await _reset_and_menu(context, cid, "Доступ открыт.\n\n" + HELP)
-    return ConversationHandler.END
+    await update.message.reply_text(FIRST_FILTER_PROMPT)
+    return AWAIT_TEXT
 
 
 async def cancel_invite(update, context):
@@ -1295,7 +1357,7 @@ async def _do_stats(context, cid):
         f"За сутки: успешно {done}, с ошибкой {failed}",
         f"Средняя длительность задачи: {avg/60:.1f} мин" if avg else "Статистики по времени нет",
         f"Общая LLM-квота: осталось {left_global} из {LLM_QUOTA_GLOBAL}",
-        f"Отслеживаемых запросов: {jobs.tracked_count(conn)} (предел {TRACKED_MAX_TOTAL})",
+        f"Отслеживаемых запросов: {jobs.tracked_count(conn)}",
         f"Размер БД: {db_mb:.1f} МБ",
     ]
     await context.bot.send_message(cid, "\n".join(lines), reply_markup=admin_kb())
@@ -1338,7 +1400,10 @@ async def _announce_result(app, job, res):
                       f"Не получилось обновить {what}: {res.get('error')}")
         return
     if job["kind"] == "collect":
-        head = (f"Готово [{res.get('method', '?')}]: {what}. Вакансий: {res['n']} "
+        method = res.get("method", "?")
+        if method.startswith("basic"):
+            method = method.replace("basic", "базовый анализ", 1)
+        head = (f"Готово [{method}]: {what}. Вакансий: {res['n']} "
                 f"(новых: {res['new']}, из кэша: {res['reused']}).")
     else:
         head = f"Пересчитано [{res.get('method', '?')}]: {what}, вакансий {res['n']}."
@@ -1389,12 +1454,9 @@ async def _notify_top_change(app, job, res):
 async def _run_job(app, job):
     conn = app.bot_data["conn"]
     loop = asyncio.get_running_loop()
-    watchers = jobs.watchers(conn, job["job_id"])
 
     def progress(msg):
-        # Прогресс интересен только тем, кто ждёт прямо сейчас. У плановых сборов
-        # подписчиков нет — корутину даже не создаём, иначе она повисает в очереди
-        # цикла и при остановке бота ругается «never awaited».
+        watchers = jobs.watchers(conn, job["job_id"])
         if not watchers:
             return
         coro = _notify(app.bot, conn, watchers, msg)
@@ -1447,38 +1509,36 @@ async def worker_loop(app, worker_id):
 
 # --- планировщик / старт -----------------------------------------------------
 async def scheduled_default(context: ContextTypes.DEFAULT_TYPE):
-    """Основной отслеживаемый запрос: часто и через LLM."""
+    """Основной отслеживаемый запрос."""
     conn = context.application.bot_data["conn"]
-    jobs.enqueue(conn, "collect", DEFAULT_QUERY, DEFAULT_AREA, ANALYZE_TOP_N, None, None)
+    if jobs.collect_status(conn, DEFAULT_QUERY, DEFAULT_AREA) in ("queued", "running"):
+        return
+    jobs.enqueue_automatic_collect(conn, DEFAULT_QUERY, DEFAULT_AREA, ANALYZE_TOP_N,
+                                   _automatic_collect_mode(), LLM_QUOTA_GLOBAL)
     _wake_workers(context)
 
 
 async def scheduled_tracked(context: ContextTypes.DEFAULT_TYPE):
-    """Пользовательские подписки: шестичасовой сбор с LLM.
-
-    Дедуп в enqueue схлопнет пары, которые уже стоят в очереди.
-    """
+    """Обновлять фильтры, начиная с самых давно ожидающих сбор."""
     conn = context.application.bot_data["conn"]
-    pairs = jobs.tracked_pairs(conn, limit=TRACKED_MAX_TOTAL)
-    queued = 0
-    for query, area, _subs in pairs:
+    now = datetime.now(timezone.utc)
+    due = []
+    for query, area, _subs in jobs.tracked_pairs(conn):
         if query == DEFAULT_QUERY and str(area) == str(DEFAULT_AREA):
-            continue  # у него свой, более частый джоб
+            continue
+        if jobs.collect_status(conn, query, area) in ("queued", "running"):
+            continue
         latest = storage.latest_ok_snapshot(conn, query, area)
-        if latest and _snapshot_age(latest) < TRACK_INTERVAL:
-            continue
         finished = jobs.last_collect_finished(conn, query, area)
-        if finished and (datetime.now(timezone.utc)
-                         - datetime.fromisoformat(finished)).total_seconds() < TRACK_INTERVAL:
-            continue
-        _, deduped, _ = jobs.enqueue(conn, "collect", query, area,
-                                     ANALYZE_TOP_N, None, None)
-        queued += 0 if deduped else 1
-    total = jobs.tracked_count(conn)
-    if total > TRACKED_MAX_TOTAL:
-        print(f"[sweep] отслеживаемых пар {total}, собираю только "
-              f"{TRACKED_MAX_TOTAL} самых популярных", flush=True)
-    print(f"[sweep] поставлено задач: {queued}", flush=True)
+        last_attempt = max(finished or "", latest["ts_utc"] if latest else "")
+        if not last_attempt or (now - datetime.fromisoformat(last_attempt)).total_seconds() >= TRACK_INTERVAL:
+            due.append((last_attempt, query, area))
+    if not due:
+        return
+    mode = _automatic_collect_mode()
+    for _, query, area in sorted(due)[:TRACK_SWEEP_BATCH]:
+        jobs.enqueue_automatic_collect(conn, query, area, ANALYZE_TOP_N,
+                                       mode, LLM_QUOTA_GLOBAL)
     _wake_workers(context)
 
 
@@ -1487,10 +1547,6 @@ async def scheduled_vacuum(context: ContextTypes.DEFAULT_TYPE):
     await asyncio.to_thread(collector.prune_expired, conn)
     await asyncio.to_thread(storage.vacuum, conn)
     await asyncio.to_thread(storage.prune_backups, DB_PATH, collector.history_retention_days())
-
-
-def _snapshot_age(snapshot):
-    return (datetime.now(timezone.utc) - datetime.fromisoformat(snapshot["ts_utc"])).total_seconds()
 
 
 def _first_delay(conn):
@@ -1530,9 +1586,7 @@ USER_COMMANDS = [
     BotCommand("refresh", "Обновить данные (сбор сейчас)"),
     BotCommand("reanalyze_llm", "Пересчитать топ через LLM (без загрузки)"),
     BotCommand("reanalyze_basic", "Пересчитать топ по словарю (без загрузки)"),
-    BotCommand("track", "Копить историю по текущему запросу"),
-    BotCommand("untrack", "Перестать отслеживать текущий запрос"),
-    BotCommand("tracked", "Мои отслеживаемые запросы"),
+    BotCommand("tracked", "Сохранённые фильтры"),
     BotCommand("status", "Статус и лимиты"),
     BotCommand("help", "Справка"),
 ]
@@ -1579,41 +1633,35 @@ def main():
     if stale:
         print(f"Возвращено в очередь после рестарта: {stale}", flush=True)
 
-    # concurrent_updates(True): апдейты разных пользователей обрабатываются
-    # параллельно — долгий сбор одного не блокирует остальных.
+    # Диалог обрабатывает апдейты по порядку: ключевые слова могут прийти сразу за инвайтом.
+    # Долгий сбор по-прежнему выполняется в воркерах.
     # AIORateLimiter: результат одной задачи рассылается всем подписчикам, без
     # троттлинга это упёрлось бы в лимиты Telegram.
     app = (Application.builder().token(get_token())
-           .concurrent_updates(True).rate_limiter(AIORateLimiter())
+           .concurrent_updates(False).rate_limiter(AIORateLimiter())
            .post_init(post_init).post_shutdown(post_shutdown).build())
     app.bot_data["conn"] = conn
 
     # Нажатие нижней кнопки — обычный текст. Из состояний диалогов его надо исключить,
     # иначе «📊 Топ» уйдёт в поисковый запрос или в поле инвайт-кода; в fallbacks кнопка
     # выполняет действие и закрывает диалог.
-    button_filter = filters.Text(list(REPLY_ACTIONS))
+    button_filter = filters.Text([*REPLY_ACTIONS, LEGACY_TRACK_BUTTON])
     dialog_text = filters.TEXT & ~filters.COMMAND & ~button_filter
-    button_fallback = MessageHandler(button_filter, on_reply_button)
+    button_fallback = MessageHandler(filters.Text(list(REPLY_ACTIONS)), on_reply_button)
 
-    invite_conv = ConversationHandler(
-        entry_points=[CommandHandler("start", cmd_start)],
-        states={AWAIT_INVITE: [MessageHandler(dialog_text, save_invite)]},
-        # /start в fallbacks: иначе повторный /start во время ввода кода не матчится
-        # ни состоянием, ни fallback'ом — и бот молча игнорирует пользователя
-        fallbacks=[CommandHandler("cancel", cancel_invite),
-                   CommandHandler("start", cmd_start), button_fallback],
-        per_message=False,
-    )
-    custom_conv = ConversationHandler(
-        entry_points=[CallbackQueryHandler(ask_custom, pattern=r"^text:custom$"),
+    user_dialogue = ConversationHandler(
+        entry_points=[CommandHandler("start", cmd_start),
+                      CallbackQueryHandler(ask_custom, pattern=r"^text:custom$"),
                       CallbackQueryHandler(ask_edit_filter, pattern=r"^edit_filter$")],
-        states={AWAIT_TEXT: [MessageHandler(dialog_text, save_custom)],
+        states={AWAIT_INVITE: [MessageHandler(dialog_text, save_invite),
+                               CommandHandler("cancel", cancel_invite)],
+                AWAIT_TEXT: [MessageHandler(dialog_text, save_custom)],
                 AWAIT_EDIT: [MessageHandler(dialog_text, save_edit_filter)]},
         fallbacks=[CommandHandler("cancel", cancel_custom), button_fallback],
+        allow_reentry=True,
         per_message=False,
     )
-    app.add_handler(invite_conv)
-    app.add_handler(custom_conv)
+    app.add_handler(user_dialogue)
     app.add_handler(CommandHandler("help", cmd_help))
     app.add_handler(CommandHandler("top", cmd_top))
     app.add_handler(CommandHandler("vacancies", cmd_vacancies))
@@ -1624,8 +1672,7 @@ def main():
     app.add_handler(CommandHandler("refresh", cmd_refresh))
     app.add_handler(CommandHandler("reanalyze_llm", cmd_reanalyze_llm))
     app.add_handler(CommandHandler("reanalyze_basic", cmd_reanalyze_basic))
-    app.add_handler(CommandHandler("track", cmd_track))
-    app.add_handler(CommandHandler("untrack", cmd_untrack))
+    app.add_handler(CommandHandler(["track", "untrack"], cmd_legacy_track))
     app.add_handler(CommandHandler("tracked", cmd_tracked))
     app.add_handler(CommandHandler("collect", cmd_collect))
     app.add_handler(CommandHandler("dict", cmd_dict))

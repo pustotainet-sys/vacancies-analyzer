@@ -116,6 +116,19 @@ def fetch_page(session, params, page):
     return resp.json()
 
 
+def _extend_unique_vacancies(vacancies, page_items, seen_ids):
+    for vacancy in page_items:
+        vacancy_id = vacancy.get("id")
+        normalized_id = (
+            str(vacancy_id).strip() if isinstance(vacancy_id, str) or type(vacancy_id) is int else ""
+        )
+        if normalized_id in seen_ids:
+            continue
+        if normalized_id:
+            seen_ids.add(normalized_id)
+        vacancies.append(vacancy)
+
+
 def fetch_vacancies(session, text, area, per_page, max_items, extra_params=None,
                     search_field=None):
     params = {
@@ -132,10 +145,11 @@ def fetch_vacancies(session, text, area, per_page, max_items, extra_params=None,
         params.update(extra_params)
 
     items = []
+    seen_ids = set()
     first = fetch_page(session, params, 0)
     total_found = first["found"]
     total_pages = first["pages"]
-    items.extend(first["items"])
+    _extend_unique_vacancies(items, first["items"], seen_ids)
     print(f"Найдено вакансий: {total_found} (страниц: {total_pages})", file=sys.stderr)
 
     for page in range(1, total_pages):
@@ -145,7 +159,7 @@ def fetch_vacancies(session, text, area, per_page, max_items, extra_params=None,
             print(f"Достигнут лимит API в {API_RESULT_LIMIT} результатов на запрос.", file=sys.stderr)
             break
         data = fetch_page(session, params, page)
-        items.extend(data["items"])
+        _extend_unique_vacancies(items, data["items"], seen_ids)
         print(f"  страница {page + 1}/{total_pages}, собрано {len(items)}", file=sys.stderr)
         time.sleep(0.3)  # мягкий троттлинг, чтобы не упереться в rate limit
 

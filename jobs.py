@@ -9,6 +9,7 @@
 
 from datetime import datetime, timedelta, timezone
 
+import storage
 from storage import _LOCK, _now
 
 _ACTIVE_SQL = "('queued','running')"
@@ -20,41 +21,123 @@ def enqueue(conn, kind, query_text, area, top_n, mode, chat_id=None):
     Возвращает (job_id, deduped, position): deduped=True — задача уже была;
     position — сколько задач стоит перед ней в очереди (0 = следующая или уже идёт).
     """
-    ts_utc, _ = _now()
-    with _LOCK:
-        row = conn.execute(
-            f"""SELECT job_id, status FROM jobs
-                WHERE kind=? AND query_text=? AND area=? AND IFNULL(mode,'')=IFNULL(?,'')
-                  AND status IN {_ACTIVE_SQL} ORDER BY job_id LIMIT 1""",
-            (kind, query_text, str(area), mode)).fetchone()
-        deduped = row is not None
-        if deduped:
-            job_id = row["job_id"]
-        else:
-            cur = conn.execute(
-                """INSERT INTO jobs(kind, query_text, area, top_n, mode, status,
-                       created_at, created_by)
-                   VALUES(?,?,?,?,?, 'queued', ?, ?)""",
-                (kind, query_text, str(area), top_n, mode, ts_utc, chat_id))
-            job_id = cur.lastrowid
-        if chat_id is not None:
-            conn.execute("INSERT OR IGNORE INTO job_watchers(job_id, chat_id) VALUES(?,?)",
-                         (job_id, chat_id))
-        pos = conn.execute(
-            "SELECT COUNT(*) c FROM jobs WHERE status='queued' AND job_id < ?",
-            (job_id,)).fetchone()["c"]
-        conn.commit()
+    with _LOCK, conn:
+        return _enqueue_locked(conn, kind, query_text, str(area), top_n, mode, chat_id)
+
+
+def _active_job_locked(conn, kind, query_text, area, mode):
+    return conn.execute(
+        f"""SELECT job_id FROM jobs
+            WHERE kind=? AND query_text=? AND area=? AND IFNULL(mode,'')=IFNULL(?,'')
+              AND status IN {_ACTIVE_SQL} ORDER BY job_id LIMIT 1""",
+        (kind, query_text, area, mode)).fetchone()
+
+
+def _watch_job_locked(conn, job_id, chat_id):
+    if chat_id is not None:
+        conn.execute("INSERT OR IGNORE INTO job_watchers(job_id, chat_id) VALUES(?,?)",
+                     (job_id, chat_id))
+
+
+def _submit_job_locked(conn, job_id, deduped, chat_id):
+    _watch_job_locked(conn, job_id, chat_id)
+    pos = conn.execute("SELECT COUNT(*) c FROM jobs WHERE status='queued' AND job_id < ?",
+                       (job_id,)).fetchone()["c"]
     return job_id, deduped, pos
+
+
+def _enqueue_locked(conn, kind, query_text, area, top_n, mode, chat_id):
+    active = _active_job_locked(conn, kind, query_text, area, mode)
+    if active is not None:
+        return _submit_job_locked(conn, active["job_id"], True, chat_id)
+    ts_utc, _ = _now()
+    created = conn.execute(
+        """INSERT INTO jobs(kind, query_text, area, top_n, mode, status, created_at, created_by)
+           VALUES(?,?,?,?,?, 'queued', ?, ?)""",
+        (kind, query_text, area, top_n, mode, ts_utc, chat_id))
+    return _submit_job_locked(conn, created.lastrowid, False, chat_id)
+
+
+def _current_collect_locked(conn, query_text, area):
+    return conn.execute(
+        """SELECT job_id, status FROM jobs WHERE kind='collect' AND query_text=? AND area=?
+           ORDER BY CASE status WHEN 'running' THEN 0 WHEN 'queued' THEN 1 ELSE 2 END,
+                    job_id DESC LIMIT 1""", (query_text, area)).fetchone()
+
+
+def _active_collect_locked(conn, query_text, area):
+    latest = _current_collect_locked(conn, query_text, area)
+    if latest is not None and latest["status"] in ("running", "queued"):
+        return latest
+    return None
+
+
+def _enqueue_automatic_collect_locked(conn, query_text, area, top_n, mode, global_limit, chat_id):
+    active = _active_collect_locked(conn, query_text, area)
+    if active is not None:
+        return _submit_job_locked(conn, active["job_id"], True, chat_id)
+    if mode == "llm" and global_limit is not None:
+        day = storage._today()
+        if storage._global_llm_quota_reached_locked(conn, day, global_limit):
+            mode = "basic"
+        else:
+            storage._spend_global_llm_quota_locked(conn, day)
+    return _enqueue_locked(conn, "collect", query_text, area, top_n, mode, chat_id)
+
+
+def enqueue_automatic_collect(conn, query_text, area, top_n, mode, global_limit, chat_id=None):
+    """Поставить автосбор с общей квотой LLM и запасным базовым анализом."""
+    with _LOCK, conn:
+        return _enqueue_automatic_collect_locked(conn, query_text, str(area), top_n, mode,
+                                                 global_limit, chat_id)
+
+
+def save_filter_and_enqueue(conn, chat_id, query_text, area, top_n, mode=None, *, global_limit=None):
+    """Сохранить и выбрать фильтр. Для новой пары также поставить сбор."""
+    area = str(area)
+    with _LOCK, conn:
+        created = storage._save_filter_locked(conn, chat_id, query_text, area)
+        storage._select_filter_locked(conn, chat_id, query_text, area)
+        if not created:
+            return None
+        return _enqueue_automatic_collect_locked(conn, query_text, area, top_n, mode,
+                                                 global_limit, chat_id)
+
+
+def rename_filter_and_enqueue(conn, chat_id, old_query, old_area, new_query, new_area,
+                              top_n, mode=None, *, global_limit=None):
+    """Перенести отслеживание на новую пару и поставить сбор в одной транзакции."""
+    new_area = str(new_area)
+    with _LOCK, conn:
+        status = storage._rename_filter_locked(conn, chat_id, old_query, str(old_area),
+                                               new_query, new_area)
+        if status == "renamed":
+            _enqueue_automatic_collect_locked(conn, new_query, new_area, top_n, mode,
+                                               global_limit, chat_id)
+        return status
+
+
+def collect_status(conn, query_text, area):
+    """Вернуть статус активного сбора или последней завершившейся попытки."""
+    with _LOCK:
+        latest = _current_collect_locked(conn, query_text, str(area))
+    return latest["status"] if latest is not None else None
+
+
+def join_active_collect(conn, query_text, area, chat_id):
+    """Подписать чат на идущий или ожидающий сбор той же пары."""
+    with _LOCK, conn:
+        active = _active_collect_locked(conn, query_text, str(area))
+        if active is None:
+            return False
+        _watch_job_locked(conn, active["job_id"], chat_id)
+    return True
 
 
 def has_active(conn, kind, query_text, area, mode):
     """Есть ли уже queued/running такая задача (проверка перед списанием квоты)."""
     with _LOCK:
-        row = conn.execute(
-            f"""SELECT 1 FROM jobs WHERE kind=? AND query_text=? AND area=?
-                  AND IFNULL(mode,'')=IFNULL(?,'') AND status IN {_ACTIVE_SQL} LIMIT 1""",
-            (kind, query_text, str(area), mode)).fetchone()
-    return row is not None
+        return _active_job_locked(conn, kind, query_text, str(area), mode) is not None
 
 
 def claim_next(conn):

@@ -1,8 +1,4 @@
-"""Тесты многопользовательской обвязки: очередь, квоты, инвайты.
-
-Логика конкурентная (несколько воркеров и общий счётчик), поэтому проверяем
-именно её, а не рендеринг сообщений.
-"""
+"""Тесты многопользовательской обвязки и пользовательских сценариев бота."""
 
 import asyncio
 import os
@@ -10,6 +6,7 @@ import sqlite3
 import threading
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -105,6 +102,31 @@ def test_enqueue_separates_different_mode(conn):
     a, _, _ = jobs.enqueue(conn, "collect", "golang", "113", 100, "llm", 1)
     b, dup, _ = jobs.enqueue(conn, "collect", "golang", "113", 100, "basic", 2)
     assert not dup and a != b
+
+
+def test_automatic_collection_shares_llm_and_fallback_jobs_under_global_quota(conn):
+    # Arrange
+    chats = (1, 2)
+    for chat_id in chats:
+        storage.register_user(conn, chat_id)
+
+    # Act
+    automatic_jobs = [
+        jobs.save_filter_and_enqueue(conn, chat_id, query, "113", 100, "llm", global_limit=1)
+        for query in ("golang", "rust")
+        for chat_id in chats
+    ]
+    queued = conn.execute("SELECT job_id, query_text, mode FROM jobs ORDER BY job_id").fetchall()
+
+    # Assert
+    assert [job[1] for job in automatic_jobs] == [False, True, False, True], automatic_jobs
+    assert [(row["query_text"], row["mode"]) for row in queued] == [
+        ("golang", "llm"), ("rust", "basic"),
+    ], f"ожидался один LLM-сбор и один базовый сбор, получено {queued}"
+    assert all(sorted(jobs.watchers(conn, row["job_id"])) == list(chats) for row in queued), (
+        "оба владельца фильтра должны получить результат общей задачи")
+    assert all(storage.llm_quota_left(conn, chat_id, 5, 1) == (5, 0) for chat_id in chats), (
+        "автоматический сбор списал личную квоту или превысил общую")
 
 
 def test_position_reflects_queue_order(conn):
@@ -247,6 +269,81 @@ def test_unknown_invite_rejected(conn):
     assert storage.redeem_invite(conn, "NOPE", 1) == "unknown_code"
 
 
+def _telegram_message(app, update_id, chat_id, text):
+    from telegram import Update
+
+    user = {"id": chat_id, "first_name": "Test", "is_bot": False}
+    message = {"message_id": update_id, "date": 1, "from": user,
+               "chat": {"id": chat_id, "type": "private"}, "text": text}
+    if text.startswith("/"):
+        message["entities"] = [{"type": "bot_command", "offset": 0, "length": len(text)}]
+    return Update.de_json({"update_id": update_id, "message": message}, app.bot)
+
+
+def _telegram_text(call):
+    return call.kwargs["text"] if "text" in call.kwargs else call.args[1]
+
+
+def test_invite_routes_next_message_to_filter_and_starts_llm_collection(conn, monkeypatch):
+    # Arrange
+    from telegram import User
+    from telegram.ext import ExtBot
+
+    import bot
+
+    async def fake_initialize(telegram_bot):
+        object.__setattr__(telegram_bot, "_bot_user", User(999, "Test", True, username="test_bot"))
+
+    app_holder = []
+    send = AsyncMock()
+    monkeypatch.setattr(bot.Application, "run_polling", lambda app, **_: app_holder.append(app))
+    monkeypatch.setattr(ExtBot, "initialize", fake_initialize)
+    monkeypatch.setattr(ExtBot, "shutdown", AsyncMock())
+    monkeypatch.setattr(ExtBot, "send_message", send)
+    monkeypatch.setattr(bot.storage, "connect", lambda path: conn)
+    monkeypatch.setattr(bot, "get_token", lambda: "999:test")
+    monkeypatch.setattr(bot, "ADMINS", set())
+    monkeypatch.setattr(bot, "SEED_CHATS", set())
+    monkeypatch.setattr(bot, "LLM_QUOTA_GLOBAL", 100)
+    monkeypatch.setattr(bot.llm, "available", lambda: True)
+    monkeypatch.setenv("LLM_MODE", "basic")
+    storage.create_invite(conn, "CODE", 1)
+    bot.main()
+    app = app_holder[0]
+    chat_id = 777
+
+    async def finish_dialogue():
+        async with app:
+            for update_id, text in enumerate(
+                ("/start", "BAD", "CODE", "📌 Отслеживать", " GoLang  Backend ", "/untrack"), 1
+            ):
+                await app.process_update(_telegram_message(app, update_id, chat_id, text))
+
+    # Act
+    asyncio.run(finish_dialogue())
+    queued = conn.execute("SELECT job_id, kind, query_text, area, mode, status FROM jobs").fetchall()
+    messages = [_telegram_text(call) for call in send.await_args_list]
+
+    # Assert
+    prompt = ("Давайте настроим новый фильтр для поиска вакансий. "
+              "Напишите следующим сообщением ключевые слова для поиска вакансий")
+    assert len(messages) == 6, f"ожидалось 6 ответов, получено {messages}"
+    assert messages[0] == bot.NEED_INVITE, messages
+    assert messages[1].startswith("Код не найден."), messages
+    assert messages[2] == prompt, f"неверный ответ после инвайта: {messages[2]}"
+    assert messages[3] == messages[5] == "Сохранённые фильтры отслеживаются автоматически.", messages
+    assert "Сбор вакансий и анализ требований поставлены в очередь." in messages[4], messages
+    assert all("Анализ требований вакансий hh.ru.\nВыберите действие:" not in text
+               for text in messages), messages
+    pair = ("golang backend", bot.DEFAULT_AREA)
+    assert storage.user_saved_filters(conn, chat_id) == [pair], "не сохранены ключевые слова"
+    assert jobs.user_tracked(conn, chat_id) == [pair], "фильтр не отслеживается автоматически"
+    selection = storage.get_chat_state(conn, chat_id, bot.STATE_DEFAULTS)
+    assert (selection["query_text"], selection["area"]) == pair, selection
+    assert [tuple(row)[1:] for row in queued] == [("collect", *pair, "llm", "queued")], queued
+    assert jobs.watchers(conn, queued[0]["job_id"]) == [chat_id], "нет получателя первого сбора"
+
+
 def test_meta_flag_fires_once(conn):
     """Сидинг env-whitelist должен отработать один раз, иначе правка .env не убирает доступ."""
     assert storage.meta_flag(conn, "users_seeded") is False
@@ -281,7 +378,9 @@ def test_ban_removes_subscriptions_and_pending_job_messages(conn):
     assert storage.user_saved_filters(conn, 1) == [("python", "all")], (
         "личные фильтры должны сохраниться для возможной разблокировки")
     storage.set_user_status(conn, 1, "active")
-    assert jobs.user_tracked(conn, 1) == [], "разблокировка автоматически вернула подписку"
+    assert jobs.user_tracked(conn, 1) == [("python", "all")], (
+        "разблокировка не вернула отслеживание сохранённого фильтра")
+    assert jobs.watchers(conn, job_id) == [2], "разблокировка вернула ожидание старой задачи"
 
 
 def test_banned_user_cannot_redeem_another_invite(conn):
@@ -355,25 +454,50 @@ def test_saved_filters_are_buttons_with_selected_pair(conn):
     import bot
     storage.save_filter(conn, 1, "python", "113")
     storage.save_filter(conn, 1, "golang", "1")
-    jobs.track(conn, "golang", "1", 1)
     state = {"query_text": "golang", "area": "1", "period_days": 30, "top_n": 15}
     # Act
-    keyboard = bot.filter_kb(state, True, storage.user_saved_filters(conn, 1),
-                             jobs.user_tracked(conn, 1))
-    saved = [button for row in keyboard.inline_keyboard for button in row
-             if button.callback_data.startswith("saved:")]
+    keyboard = bot.filter_kb(state, storage.user_saved_filters(conn, 1))
+    buttons = [button for row in keyboard.inline_keyboard for button in row]
+    saved = [button for button in buttons if button.callback_data.startswith("saved:")]
     # Assert
     assert len(saved) == 2, f"ожидались две кнопки, получено {len(saved)}"
-    assert saved[1].text.startswith("• 📌 golang /"), (
+    assert saved[1].text.startswith("• golang /"), (
         f"активная пара не отмечена: {saved[1].text}")
     assert saved[1].callback_data.endswith(bot._saved_filter_token("golang", "1")), (
         f"неверная привязка кнопки: {saved[1].callback_data}")
     query_buttons = keyboard.inline_keyboard[3]
     assert query_buttons[0].text == "✏️ golang", query_buttons
     assert query_buttons[0].callback_data == "edit_filter", query_buttons
-    assert any(button.callback_data == "text:custom"
-               for row in keyboard.inline_keyboard for button in row), (
+    assert any(button.callback_data == "text:custom" for button in buttons), (
         "после выбора существующего фильтра пропала возможность создать новый")
+    assert not any(button.callback_data == "track" for button in buttons), (
+        "в фильтрах осталась кнопка отслеживания")
+    assert not any("Отслеживать" in button.text for row in bot.reply_kb(1).keyboard
+                   for button in row), "кнопка отслеживания осталась в нижней клавиатуре"
+
+
+def test_legacy_inline_tracking_button_refreshes_previous_keyboard(conn):
+    # Arrange
+    import bot
+
+    chat_id = 1
+    storage.register_user(conn, chat_id)
+    storage.save_filter(conn, chat_id, "golang", "113")
+    storage.get_chat_state(conn, chat_id, bot.STATE_DEFAULTS)
+    storage.set_chat_state(conn, chat_id, query_text="golang", area="113")
+    callback = SimpleNamespace(data="track", message=SimpleNamespace(chat=SimpleNamespace(id=chat_id)),
+                               answer=AsyncMock(), edit_message_reply_markup=AsyncMock())
+    update = SimpleNamespace(callback_query=callback, effective_user=None)
+    context = SimpleNamespace(application=SimpleNamespace(bot_data={"conn": conn}))
+
+    # Act
+    asyncio.run(bot.on_callback(update, context))
+
+    # Assert
+    keyboard = callback.edit_message_reply_markup.await_args.kwargs["reply_markup"]
+    assert all(button.callback_data != "track" for row in keyboard.inline_keyboard
+               for button in row), "старое меню по-прежнему позволяет отключить отслеживание"
+    assert jobs.user_tracked(conn, chat_id) == [("golang", "113")], "отслеживание отключилось"
 
 
 def test_new_user_has_no_default_filter():
@@ -630,12 +754,11 @@ def test_rename_filter_rejects_existing_target_without_changes(conn):
     # Arrange
     storage.save_filter(conn, 1, "ai ии", "113")
     storage.save_filter(conn, 1, "python", "113")
-    jobs.track(conn, "ai ии", "113", 1)
     # Act
     status = storage.rename_filter(conn, 1, "ai ии", "113", "python", "113")
     # Assert
     assert status == "exists", f"дубликат был принят: {status}"
-    assert jobs.user_tracked(conn, 1) == [("ai ии", "113")], (
+    assert set(jobs.user_tracked(conn, 1)) == {("ai ии", "113"), ("python", "113")}, (
         "отслеживание изменилось при отказе")
 
 
@@ -679,6 +802,30 @@ def test_existing_tracked_filters_migrate_to_saved(tmp_path):
     conn.close()
 
 
+def test_startup_tracks_existing_filters_of_active_users(conn):
+    # Arrange
+    storage.register_user(conn, 1)
+    storage.register_user(conn, 2, status="banned")
+    created_at = datetime.now(timezone.utc).isoformat()
+    conn.executemany(
+        "INSERT INTO saved_filters(chat_id, query_text, area, created_at) VALUES(?, ?, ?, ?)",
+        [(1, "golang", "113", created_at), (1, "   ", "113", created_at),
+         (2, "rust", "113", created_at)],
+    )
+    conn.commit()
+
+    # Act
+    storage.init_schema(conn)
+    storage.init_schema(conn)
+
+    # Assert
+    assert jobs.user_tracked(conn, 1) == [("golang", "113")], (
+        "запуск должен подключить только непустые сохранённые фильтры")
+    assert storage.user_saved_filters(conn, 1) == [("golang", "113")], (
+        "пустой фильтр не должен мешать настройке или появляться в меню")
+    assert jobs.user_tracked(conn, 2) == [], "фильтры заблокированного не должны обновляться"
+
+
 def test_scheduled_filter_uses_llm_mode_and_skips_fresh_snapshot(conn, monkeypatch):
     # Arrange
     import bot
@@ -688,12 +835,14 @@ def test_scheduled_filter_uses_llm_mode_and_skips_fresh_snapshot(conn, monkeypat
     storage.write_snapshot(conn, {"query_text": "rust", "area": "2", "method": "llm"},
                            _result(1, {"Rust": 1}), [])
     monkeypatch.setattr(bot, "_wake_workers", lambda context: None)
+    monkeypatch.setattr(bot.llm, "available", lambda: True)
+    monkeypatch.setattr(bot, "LLM_QUOTA_GLOBAL", 100)
     context = SimpleNamespace(application=SimpleNamespace(bot_data={"conn": conn}))
     # Act
     asyncio.run(bot.scheduled_tracked(context))
     queued = conn.execute("SELECT query_text, area, top_n, mode FROM jobs").fetchall()
     # Assert
-    assert [tuple(row) for row in queued] == [("golang", "1", bot.ANALYZE_TOP_N, None)], (
+    assert [tuple(row) for row in queued] == [("golang", "1", bot.ONDEMAND_TOP_N, "llm")], (
         f"неверные фоновые задачи: {[tuple(row) for row in queued]}")
 
 
@@ -710,6 +859,29 @@ def test_failed_tracked_collect_waits_for_next_interval(conn, monkeypatch):
     jobs_count = conn.execute("SELECT COUNT(*) FROM jobs").fetchone()[0]
     # Assert
     assert jobs_count == 1, f"после недавней ошибки созданы повторные задачи: {jobs_count}"
+
+
+def test_tracked_sweep_collects_next_due_filter_while_first_is_active(conn, monkeypatch):
+    # Arrange
+    import bot
+
+    storage.register_user(conn, 101)
+    for query in ("golang", "rust"):
+        storage.save_filter(conn, 101, query, "113")
+    monkeypatch.setattr(bot, "TRACK_SWEEP_BATCH", 1)
+    monkeypatch.setattr(bot.llm, "available", lambda: False)
+    context = SimpleNamespace(application=SimpleNamespace(bot_data={"conn": conn}))
+
+    # Act
+    asyncio.run(bot.scheduled_tracked(context))
+    first = jobs.claim_next(conn)
+    asyncio.run(bot.scheduled_tracked(context))
+    second = jobs.claim_next(conn)
+
+    # Assert
+    assert first and first["query_text"] == "golang", f"неверная первая задача: {first}"
+    assert second and second["query_text"] == "rust", f"неверная вторая задача: {second}"
+    assert jobs.queue_depth(conn) == (0, 2), "для одного из фильтров создан лишний сбор"
 
 
 def test_top_change_tracks_rank_and_frequency(conn):
@@ -870,6 +1042,64 @@ def _snapshot(conn, query, rows, area="113"):
         _result(len(rows), {"python": len(rows)}), rows)
 
 
+@pytest.mark.parametrize(("phase", "top_text", "vacancies_text"), [
+    pytest.param("no_filter", "Сначала создайте фильтр для поиска вакансий.",
+                 "Сначала создайте фильтр для поиска вакансий.", id="no-filter"),
+    pytest.param("idle", "По этому фильтру ещё нет данных.",
+                 "По этому фильтру ещё нет данных.", id="existing-filter-without-job"),
+    pytest.param("queued", "Первый сбор ещё не завершён",
+                 "Первый сбор ещё не завершён", id="queued"),
+    pytest.param("running", "Первый сбор ещё не завершён",
+                 "Первый сбор ещё не завершён", id="running"),
+    pytest.param("error", "Нажмите «⟳ Обновить», чтобы повторить.",
+                 "Нажмите «⟳ Обновить», чтобы повторить.", id="collection-failed"),
+    pytest.param("empty", "По этому фильтру вакансий не найдено.",
+                 "По этому фильтру вакансий не найдено.", id="successful-empty-snapshot"),
+    pytest.param("ready", "Топ требований: golang", "Актуальные вакансии: golang",
+                 id="successful-snapshot"),
+])
+def test_top_and_vacancies_report_selected_filter_state(conn, monkeypatch, phase,
+                                                        top_text, vacancies_text):
+    # Arrange
+    import bot
+
+    chat_id, query, area = 123, "golang", "113"
+    storage.get_chat_state(conn, chat_id, bot.STATE_DEFAULTS)
+    if phase != "no_filter":
+        storage.save_filter(conn, chat_id, query, area)
+        storage.set_chat_state(conn, chat_id, query_text=query, area=area)
+    if phase in ("queued", "running", "error"):
+        job_id, _, _ = jobs.enqueue(conn, "collect", query, area, 100, "llm", chat_id)
+        if phase == "running":
+            jobs.claim_next(conn)
+        if phase == "error":
+            jobs.finish(conn, job_id, "error", error="temporary")
+    elif phase in ("empty", "ready"):
+        rows = [_vac("1", "2026-01-01T00:00:00+00:00")] if phase == "ready" else []
+        _snapshot(conn, query, rows, area)
+    monkeypatch.setattr(bot, "CUSTOM_FRESH_SECONDS", 3600)
+    send = AsyncMock()
+    context = SimpleNamespace(bot=SimpleNamespace(send_message=send),
+                              application=SimpleNamespace(bot_data={"conn": conn}))
+    queue_before = jobs.queue_depth(conn)
+
+    # Act
+    asyncio.run(bot._do_top(context, chat_id))
+    asyncio.run(bot._do_vacancies(context, chat_id))
+
+    # Assert
+    messages = [_telegram_text(call) for call in send.await_args_list]
+    assert len(messages) == 2, f"ожидалось по одному ответу на действие, получено {messages}"
+    assert top_text in messages[0], f"неверный ответ на «Топ»: {messages[0]}"
+    assert vacancies_text in messages[1], f"неверный ответ на «Вакансии»: {messages[1]}"
+    if phase == "no_filter":
+        for call in send.await_args_list:
+            keyboard = call.kwargs["reply_markup"]
+            assert keyboard.inline_keyboard[0][0].callback_data == "text:custom", (
+                "нет кнопки для создания первого фильтра")
+    assert jobs.queue_depth(conn) == queue_before, "запрос результата повторно запустил сбор"
+
+
 def test_details_stored_once_across_snapshots(conn):
     rows = [_vac("1", "2026-01-01T00:00:00+0300")]
     _snapshot(conn, "python", rows)
@@ -904,6 +1134,59 @@ def test_snapshot_preserves_hh_search_order(conn):
     # Assert
     assert [row["vac_id"] for row in listed] == [
         "older-relevant", "newer-less-relevant"], "нарушен порядок релевантности hh"
+
+
+def test_vacancy_groups_fill_list_after_grouping_and_keep_every_link(conn):
+    # Arrange
+    published = "2026-11-11T00:00:00+03:00"
+    title = "Руководитель департамента ИИ"
+    duplicates = [_vac(str(number), published, name=title) for number in range(1, 13)]
+    later_match = _vac("14", published, name=title, area="Казань")
+    run_id = _snapshot(conn, "агентные системы",
+                       [*duplicates, _vac("13", published), later_match], "all")
+    _snapshot(conn, "агентные системы", [_vac("15", published, name=title)], "all")
+
+    # Act
+    groups = storage.snapshot_vacancy_groups(conn, run_id, limit=2)
+    details = storage.snapshot_vacancy_group(conn, run_id, "1")
+
+    # Assert
+    assert [group[0]["vac_id"] for group in groups] == ["1", "13"], (
+        "одинаковые публикации вытеснили следующую вакансию или нарушили порядок hh")
+    assert [vacancy["vac_id"] for vacancy in details] == [
+        *[str(number) for number in range(1, 13)], "14"
+    ], "карточка должна включать поздние варианты того же снимка"
+    assert details[-1]["area"] == "Казань", "у варианта потерялся город"
+    assert details[-1]["alternate_url"] == "https://hh.ru/vacancy/14", (
+        "у варианта потерялась прямая ссылка")
+    assert storage.snapshot_vacancy_group(conn, run_id, "15") == [], (
+        "объявление из другого снимка нельзя открыть под этим снимком")
+
+
+@pytest.mark.parametrize(("first_fields", "second_fields", "expected"), [
+    pytest.param({}, {}, 1, id="same-content"),
+    pytest.param({}, {"description": "Работа  с\nLLM"}, 1, id="whitespace"),
+    pytest.param({}, {"description": "Работа с RAG"}, 2, id="different-description"),
+    pytest.param({}, {"company": "Другая компания"}, 2, id="different-company"),
+    pytest.param({}, {"name": "Руководитель департамента ИИ и робототехники"}, 2,
+                 id="different-title-after-button-cutoff"),
+    pytest.param({"description": None}, {"description": None}, 2, id="missing-description"),
+    pytest.param({"company": None}, {"company": None}, 2, id="missing-employer"),
+    pytest.param({"name": None}, {"name": None}, 2, id="missing-title"),
+])
+def test_vacancy_groups_require_matching_full_fields(conn, first_fields, second_fields, expected):
+    # Arrange
+    published = "2026-11-11T00:00:00+03:00"
+    shared_fields = {"name": "Руководитель департамента ИИ и аналитики", "description": "Работа с LLM"}
+    rows = [_vac("1", published, **(shared_fields | first_fields)),
+            _vac("2", published, **(shared_fields | second_fields))]
+    run_id = _snapshot(conn, "агентные системы", rows)
+
+    # Act
+    groups = storage.snapshot_vacancy_groups(conn, run_id, limit=12)
+
+    # Assert
+    assert len(groups) == expected, f"ожидалось {expected} позиций, получено {len(groups)}"
 
 
 def test_stored_details_skips_missing_description(conn):

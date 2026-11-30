@@ -13,7 +13,7 @@ from pathlib import Path
 
 _LOCK = threading.Lock()
 MSK = timezone(timedelta(hours=3))
-SCHEMA_VERSION = "3"
+SCHEMA_VERSION = "4"
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS snapshots (
@@ -86,6 +86,8 @@ CREATE TABLE IF NOT EXISTS jobs (
     created_at TEXT, started_at TEXT, finished_at TEXT,
     created_by INTEGER, run_id INTEGER, method TEXT, n INTEGER, error TEXT);
 CREATE INDEX IF NOT EXISTS ix_jobs_status ON jobs(status, job_id);
+CREATE INDEX IF NOT EXISTS ix_jobs_collect_pair ON jobs(query_text, area, job_id)
+    WHERE kind='collect';
 
 CREATE TABLE IF NOT EXISTS job_watchers (
     job_id INTEGER NOT NULL REFERENCES jobs(job_id) ON DELETE CASCADE,
@@ -128,10 +130,10 @@ def init_schema(conn):
         if not seeded:
             conn.execute("INSERT OR IGNORE INTO saved_filters(chat_id, query_text, area, created_at) "
                          "SELECT chat_id, query_text, area, COALESCE(created_at, '') "
-                         "FROM tracked_queries WHERE chat_id>0")
+                         "FROM tracked_queries WHERE chat_id>0 AND TRIM(query_text)<>''")
             conn.execute("INSERT OR IGNORE INTO saved_filters(chat_id, query_text, area, created_at) "
                          "SELECT chat_id, query_text, area, COALESCE(updated_at, '') "
-                         "FROM chat_state")
+                         "FROM chat_state WHERE TRIM(query_text)<>''")
             conn.execute("INSERT INTO meta(key, value) VALUES('saved_filters_seeded', '1')")
         # Ранее новый чат автоматически получал python как активный запрос.
         # Если пользователь его не сохранял и не отслеживал, начать с пустого выбора.
@@ -142,10 +144,11 @@ def init_schema(conn):
             "WHERE t.chat_id=chat_state.chat_id AND t.query_text=chat_state.query_text "
             "AND t.area=chat_state.area)")
         # Очистить подписки, оставшиеся у заблокированных до исправления /ban.
-        conn.execute("DELETE FROM tracked_queries WHERE chat_id IN "
+        conn.execute("DELETE FROM tracked_queries WHERE TRIM(query_text)='' OR chat_id IN "
                      "(SELECT chat_id FROM users WHERE status='banned')")
         conn.execute("DELETE FROM job_watchers WHERE chat_id IN "
                      "(SELECT chat_id FROM users WHERE status='banned')")
+        _restore_saved_tracking_locked(conn)
         conn.execute("INSERT INTO meta(key, value) VALUES('schema_version', ?) "
                      "ON CONFLICT(key) DO UPDATE SET value=excluded.value", (SCHEMA_VERSION,))
         conn.commit()
@@ -424,16 +427,43 @@ def tech_counts(conn, run_id):
             for r in rows}
 
 
-def snapshot_vacancies(conn, run_id, limit):
+def snapshot_vacancies(conn, run_id, limit=None):
     """Вакансии снимка в порядке релевантности hh (старые снимки — по дате)."""
+    sql = """SELECT d.vac_id, d.name, d.company, i.published_at, d.area, d.alternate_url,
+                    d.description, d.key_skills_json, d.snippet_req, d.snippet_resp
+             FROM snapshot_items i JOIN vacancy_details d USING (vac_id)
+             WHERE i.run_id=? ORDER BY i.search_rank IS NULL, i.search_rank,
+                 i.published_at DESC, d.vac_id DESC"""
     with _LOCK:
-        rows = conn.execute(
-            """SELECT d.vac_id, d.name, d.company, i.published_at, d.alternate_url
-               FROM snapshot_items i JOIN vacancy_details d USING (vac_id)
-               WHERE i.run_id=? ORDER BY i.search_rank IS NULL, i.search_rank,
-                   i.published_at DESC, d.vac_id DESC LIMIT ?""",
-            (run_id, limit)).fetchall()
+        rows = conn.execute(sql + " LIMIT COALESCE(?, -1)", (run_id, limit)).fetchall()
     return [dict(r) for r in rows]
+
+
+def _snapshot_vacancy_groups(conn, run_id):
+    groups = {}
+    for vacancy in snapshot_vacancies(conn, run_id):
+        title = " ".join((vacancy["name"] or "").split())
+        employer = " ".join((vacancy["company"] or "").split())
+        description = " ".join((vacancy["description"] or "").split())
+        # Без полного описания совпадение названия и работодателя ничего не говорит о копии.
+        key = (title, employer, description) if title and employer and description else vacancy["vac_id"]
+        groups.setdefault(key, []).append(vacancy)
+    return list(groups.values())
+
+
+def snapshot_vacancy_groups(conn, run_id, limit):
+    """Количество позиций ограничивается после группировки. Первый вариант — самый релевантный."""
+    groups = _snapshot_vacancy_groups(conn, run_id)
+    return groups if limit < 0 else groups[:limit]
+
+
+def snapshot_vacancy_group(conn, run_id, representative_id):
+    """Варианты объявления из того снимка, в котором пользователь открыл карточку."""
+    representative_id = str(representative_id)
+    for group in _snapshot_vacancy_groups(conn, run_id):
+        if any(vacancy["vac_id"] == representative_id for vacancy in group):
+            return group
+    return []
 
 
 def raw_vacancies(conn, run_id):
@@ -535,60 +565,102 @@ def set_chat_state(conn, chat_id, **fields):
         conn.commit()
 
 
-def save_filter(conn, chat_id, query_text, area):
+def _track_saved_filter_locked(conn, chat_id, query_text, area, created_at):
+    conn.execute(
+        """INSERT OR IGNORE INTO tracked_queries(query_text, area, chat_id, created_at)
+           SELECT ?, ?, ?, ? WHERE NOT EXISTS (
+               SELECT 1 FROM users WHERE chat_id=? AND status='banned')""",
+        (query_text, area, chat_id, created_at, chat_id))
+
+
+def _restore_saved_tracking_locked(conn, chat_id=None):
+    sql = """INSERT OR IGNORE INTO tracked_queries(query_text, area, chat_id, created_at)
+             SELECT f.query_text, f.area, f.chat_id, f.created_at
+             FROM saved_filters f JOIN users u ON u.chat_id=f.chat_id
+             WHERE u.status='active' AND TRIM(f.query_text)<>''"""
+    if chat_id is None:
+        conn.execute(sql)
+    else:
+        conn.execute(sql + " AND f.chat_id=?", (chat_id,))
+
+
+def _save_filter_locked(conn, chat_id, query_text, area):
     ts_utc, _ = _now()
-    with _LOCK:
-        conn.execute("INSERT OR IGNORE INTO saved_filters(chat_id, query_text, area, created_at) "
-                     "VALUES(?,?,?,?)", (chat_id, query_text, str(area), ts_utc))
-        conn.commit()
+    inserted = conn.execute(
+        "INSERT OR IGNORE INTO saved_filters(chat_id, query_text, area, created_at) "
+        "VALUES(?,?,?,?)", (chat_id, query_text, area, ts_utc))
+    _track_saved_filter_locked(conn, chat_id, query_text, area, ts_utc)
+    return inserted.rowcount == 1
+
+
+def save_filter(conn, chat_id, query_text, area):
+    with _LOCK, conn:
+        _save_filter_locked(conn, chat_id, query_text, str(area))
+
+
+def _select_filter_locked(conn, chat_id, query_text, area):
+    ts_utc, _ = _now()
+    conn.execute(
+        """INSERT INTO chat_state(chat_id, query_text, area, updated_at) VALUES(?,?,?,?)
+           ON CONFLICT(chat_id) DO UPDATE SET query_text=excluded.query_text,
+               area=excluded.area, updated_at=excluded.updated_at""",
+        (chat_id, query_text, area, ts_utc))
 
 
 def user_saved_filters(conn, chat_id):
     with _LOCK:
         rows = conn.execute(
-            "SELECT query_text, area FROM saved_filters WHERE chat_id=? "
+            "SELECT query_text, area FROM saved_filters WHERE chat_id=? AND TRIM(query_text)<>'' "
             "ORDER BY created_at, rowid", (chat_id,)).fetchall()
     return [(row["query_text"], row["area"]) for row in rows]
 
 
+def _remove_filter_tracking_locked(conn, chat_id, query_text, area):
+    conn.execute("DELETE FROM tracked_queries WHERE chat_id=? AND query_text=? AND area=?",
+                 (chat_id, query_text, area))
+    conn.execute(
+        """DELETE FROM job_watchers WHERE chat_id=? AND job_id IN (
+               SELECT job_id FROM jobs WHERE query_text=? AND area=?)""",
+        (chat_id, query_text, area))
+
+
 def delete_filter(conn, chat_id, query_text, area):
-    with _LOCK:
+    area = str(area)
+    with _LOCK, conn:
         conn.execute("DELETE FROM saved_filters WHERE chat_id=? AND query_text=? AND area=?",
-                     (chat_id, query_text, str(area)))
-        conn.commit()
+                     (chat_id, query_text, area))
+        _remove_filter_tracking_locked(conn, chat_id, query_text, area)
+
+
+def _rename_filter_locked(conn, chat_id, old_query, old_area, new_query, new_area):
+    source = conn.execute(
+        "SELECT created_at FROM saved_filters WHERE chat_id=? AND query_text=? AND area=?",
+        (chat_id, old_query, old_area)).fetchone()
+    if not source:
+        return "missing"
+    if (old_query, old_area) == (new_query, new_area):
+        return "unchanged"
+    target = conn.execute(
+        "SELECT 1 FROM saved_filters WHERE chat_id=? AND query_text=? AND area=?",
+        (chat_id, new_query, new_area)).fetchone()
+    if target:
+        return "exists"
+    conn.execute("UPDATE saved_filters SET query_text=?, area=? "
+                 "WHERE chat_id=? AND query_text=? AND area=?",
+                 (new_query, new_area, chat_id, old_query, old_area))
+    _remove_filter_tracking_locked(conn, chat_id, old_query, old_area)
+    _track_saved_filter_locked(conn, chat_id, new_query, new_area, source["created_at"])
+    conn.execute("UPDATE chat_state SET query_text=?, area=? "
+                 "WHERE chat_id=? AND query_text=? AND area=?",
+                 (new_query, new_area, chat_id, old_query, old_area))
+    return "renamed"
 
 
 def rename_filter(conn, chat_id, old_query, old_area, new_query, new_area):
-    """Исправить сохранённую пару и перенести её подписку, если она включена."""
-    old_area, new_area = str(old_area), str(new_area)
-    with _LOCK:
-        source = conn.execute(
-            "SELECT 1 FROM saved_filters WHERE chat_id=? AND query_text=? AND area=?",
-            (chat_id, old_query, old_area)).fetchone()
-        if not source:
-            return "missing"
-        if (old_query, old_area) == (new_query, new_area):
-            return "unchanged"
-        target = conn.execute(
-            "SELECT 1 FROM saved_filters WHERE chat_id=? AND query_text=? AND area=?",
-            (chat_id, new_query, new_area)).fetchone()
-        if target:
-            return "exists"
-        conn.execute("UPDATE saved_filters SET query_text=?, area=? "
-                     "WHERE chat_id=? AND query_text=? AND area=?",
-                     (new_query, new_area, chat_id, old_query, old_area))
-        conn.execute(
-            "INSERT OR IGNORE INTO tracked_queries(query_text, area, chat_id, created_at) "
-            "SELECT ?, ?, chat_id, created_at FROM tracked_queries "
-            "WHERE chat_id=? AND query_text=? AND area=?",
-            (new_query, new_area, chat_id, old_query, old_area))
-        conn.execute("DELETE FROM tracked_queries WHERE chat_id=? AND query_text=? AND area=?",
-                     (chat_id, old_query, old_area))
-        conn.execute("UPDATE chat_state SET query_text=?, area=? "
-                     "WHERE chat_id=? AND query_text=? AND area=?",
-                     (new_query, new_area, chat_id, old_query, old_area))
-        conn.commit()
-    return "renamed"
+    """Исправить сохранённую пару и перенести отслеживание на новую."""
+    with _LOCK, conn:
+        return _rename_filter_locked(conn, chat_id, old_query, str(old_area),
+                                     new_query, str(new_area))
 
 
 # --- пользователи и инвайты --------------------------------------------------
@@ -620,12 +692,13 @@ def touch_user(conn, chat_id, username=None):
 
 
 def set_user_status(conn, chat_id, status):
-    with _LOCK:
+    with _LOCK, conn:
         cur = conn.execute("UPDATE users SET status=? WHERE chat_id=?", (status, chat_id))
         if cur.rowcount and status == "banned":
             conn.execute("DELETE FROM tracked_queries WHERE chat_id=?", (chat_id,))
             conn.execute("DELETE FROM job_watchers WHERE chat_id=?", (chat_id,))
-        conn.commit()
+        elif cur.rowcount and status == "active":
+            _restore_saved_tracking_locked(conn, chat_id)
     return cur.rowcount > 0
 
 
@@ -634,7 +707,8 @@ def list_users(conn, limit=50):
         rows = conn.execute(
             "SELECT u.chat_id, u.username, u.status, u.first_seen, u.last_seen, "
             "u.llm_jobs_today, "
-            "(SELECT COUNT(*) FROM saved_filters f WHERE f.chat_id = u.chat_id) "
+            "(SELECT COUNT(*) FROM saved_filters f WHERE f.chat_id = u.chat_id "
+            "AND TRIM(f.query_text) <> '') "
             "AS saved_filter_count "
             "FROM users u ORDER BY u.last_seen DESC LIMIT ?", (limit,)).fetchall()
     return [dict(r) for r in rows]
@@ -696,6 +770,16 @@ def list_invites(conn, limit=30):
 
 
 # --- суточные квоты на LLM ---------------------------------------------------
+def _global_llm_quota_reached_locked(conn, day, global_limit):
+    used = conn.execute("SELECT llm_jobs FROM daily_usage WHERE day=?", (day,)).fetchone()
+    return (used["llm_jobs"] if used else 0) >= global_limit
+
+
+def _spend_global_llm_quota_locked(conn, day):
+    conn.execute("INSERT INTO daily_usage(day, llm_jobs) VALUES(?, 1) "
+                 "ON CONFLICT(day) DO UPDATE SET llm_jobs = llm_jobs + 1", (day,))
+
+
 def try_spend_llm_quota(conn, chat_id, user_limit, global_limit):
     """Списать одну LLM-задачу. Возвращает 'ok' | 'user_exceeded' | 'global_exceeded'.
 
@@ -705,8 +789,7 @@ def try_spend_llm_quota(conn, chat_id, user_limit, global_limit):
     """
     day = _today()
     with _LOCK:
-        used = conn.execute("SELECT llm_jobs FROM daily_usage WHERE day=?", (day,)).fetchone()
-        if used and used["llm_jobs"] >= global_limit:
+        if _global_llm_quota_reached_locked(conn, day, global_limit):
             return "global_exceeded"
         row = conn.execute("SELECT llm_jobs_today, quota_date FROM users WHERE chat_id=?",
                            (chat_id,)).fetchone()
@@ -715,8 +798,7 @@ def try_spend_llm_quota(conn, chat_id, user_limit, global_limit):
             return "user_exceeded"
         conn.execute("UPDATE users SET llm_jobs_today=?, quota_date=? WHERE chat_id=?",
                      (spent + 1, day, chat_id))
-        conn.execute("INSERT INTO daily_usage(day, llm_jobs) VALUES(?, 1) "
-                     "ON CONFLICT(day) DO UPDATE SET llm_jobs = llm_jobs + 1", (day,))
+        _spend_global_llm_quota_locked(conn, day)
         conn.commit()
     return "ok"
 

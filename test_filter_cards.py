@@ -331,3 +331,35 @@ def test_finished_collect_sends_top_to_every_requester(chat, chat_state_query):
     callbacks = _callbacks(last.kwargs["reply_markup"])
     assert bot._card_cb("top", "python", "all") in callbacks, (
         f"кнопки под топом не привязаны к его фильтру: {callbacks}")
+
+
+@pytest.mark.parametrize("presses", [1, 2, 3])
+def test_filters_button_replaces_old_bottom_keyboard_once(chat, presses):
+    # Arrange
+    conn, context = chat
+    _save(conn, ("python", "all"))
+    update = SimpleNamespace(message=SimpleNamespace(text="⚙️ Фильтры"),
+                             effective_chat=SimpleNamespace(id=CHAT_ID), effective_user=None)
+    # Act
+    for _ in range(presses):
+        asyncio.run(bot.on_reply_button(update, context))
+    # Assert
+    notices = [call for call in context.bot.send_message.await_args_list
+               if call.args[1:] == (bot.REPLY_KB_UPDATED_TEXT,)]
+    assert len(notices) == 1, f"уведомлений об обновлении меню: {len(notices)}"
+    keyboard = [b.text for row in notices[0].kwargs["reply_markup"].keyboard for b in row]
+    assert keyboard == ["⚙️ Фильтры", "ℹ️ Статус"], keyboard
+    cards = [text for text in _sent_texts(context) if text.startswith("🔍 python")]
+    assert len(cards) == presses, f"карточки должны приходить на каждое нажатие: {cards}"
+
+
+def test_status_carries_new_bottom_keyboard(chat):
+    # Arrange
+    conn, context = chat
+    update = SimpleNamespace(effective_chat=SimpleNamespace(id=CHAT_ID), effective_user=None,
+                             message=SimpleNamespace(text="ℹ️ Статус"))
+    # Act
+    asyncio.run(bot.cmd_status(update, context))
+    # Assert
+    markup = context.bot.send_message.await_args_list[-1].kwargs["reply_markup"]
+    assert [b.text for row in markup.keyboard for b in row] == ["⚙️ Фильтры", "ℹ️ Статус"], markup

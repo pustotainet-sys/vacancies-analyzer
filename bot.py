@@ -778,7 +778,8 @@ async def cmd_status(update, context):
             providers.append("OpenRouter: " + ", ".join(llm.models()))
         lines.append(f"Режим ручного сбора: {os.environ.get('LLM_MODE', 'auto')}; "
                      + ("; ".join(providers) or "нет ключей (GEMINI/OPENROUTER)"))
-    await _send_messages(context.bot, cid, _chunk(lines, ""))
+    # у статуса нет своих inline-кнопок — заодно освежаем нижнюю клавиатуру
+    await _send_messages(context.bot, cid, _chunk(lines, ""), reply_kb(cid))
 
 
 def _top_n_for(query_text, area):
@@ -915,6 +916,20 @@ async def unknown(update, context):
     await _send_with_reply_keyboard(context, cid, "Не понял. Пользуйтесь кнопками ниже или /help.")
 
 
+# Telegram хранит нижнюю клавиатуру на устройстве и меняет её, только когда бот
+# пришлёт новую. Кнопка «⚙️ Фильтры» была и в прежней клавиатуре, а карточки несут
+# свои inline-кнопки, поэтому новую клавиатуру присылаем отдельно — один раз на чат.
+REPLY_KB_VERSION_FLAG = "reply_kb_v2:{chat_id}"
+REPLY_KB_UPDATED_TEXT = ("Нижнее меню обновлено: действия теперь у каждого фильтра, "
+                         "внизу — «⚙️ Фильтры» и «ℹ️ Статус».")
+
+
+async def _replace_old_reply_keyboard_once(context, chat_id):
+    if storage.meta_flag(_conn(context), REPLY_KB_VERSION_FLAG.format(chat_id=chat_id)):
+        return
+    await context.bot.send_message(chat_id, REPLY_KB_UPDATED_TEXT, reply_markup=reply_kb(chat_id))
+
+
 async def on_reply_button(update, context):
     """Нажатие кнопки нижней клавиатуры — приходит обычным текстом."""
     if not await _pass(update, context):
@@ -933,6 +948,7 @@ async def on_reply_button(update, context):
     if action == "status":
         await cmd_status(update, context)
     elif action == "flt":
+        await _replace_old_reply_keyboard_once(context, cid)
         await _send_filter_cards(context, cid)
     elif action == "admin":
         if not await _admin_only(update, context):

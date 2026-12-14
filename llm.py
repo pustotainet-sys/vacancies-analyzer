@@ -12,10 +12,12 @@ import json
 import math
 import os
 import re
+import threading
 import time
 from collections import Counter
 from contextlib import ExitStack
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
 
 import requests
 
@@ -23,6 +25,22 @@ from extract import strip_html
 
 API_URL = "https://openrouter.ai/api/v1/chat/completions"
 MAX_MODEL_ATTEMPTS = 3
+RETRY_BACKOFF_S = 2.0  # пауза перед повтором при 5xx и сетевых сбоях: 2 с, 4 с
+
+# 429 у Gemini бывает двух видов. Минутный лимит отпускает через retryDelay — ждём
+# и остаёмся на модели, чтобы соседние сборы размечала одна и та же модель. Суточная
+# квота (quotaId вида ...PerDay...) до сброса не отпустит: модель пропускаем сразу.
+TOO_MANY_REQUESTS = 429
+DAILY_QUOTA_MARKER = "perday"
+RETRY_DELAY = re.compile(r"^(\d+(?:\.\d+)?)s$")
+DEFAULT_RATE_LIMIT_WAIT_S = 60.0
+MAX_RATE_LIMIT_WAIT_S = 120.0
+# дальше лимит не отпускает — считаем сбоем модели; меньше, чем в разовых прогонах:
+# задачи бота ждут пользователи
+MAX_RATE_LIMIT_WAITS = 5
+# суточные квоты Gemini обнуляются в полночь по тихоокеанскому времени
+QUOTA_RESET_TZ = ZoneInfo("America/Los_Angeles")
+MSK = timezone(timedelta(hours=3))
 
 # перечень моделей по приоритету: при ошибке пробуем следующую
 DEFAULT_MODELS = [
@@ -135,6 +153,72 @@ def _dump_write(f, obj):
         _log(f"ошибка записи дампа: {e}")
 
 
+class ExhaustedModels:
+    """Модели с исчерпанной суточной квотой и момент, когда их можно звать снова.
+
+    Общая для воркеров очереди: квота одна на ключ, а сборы идут в двух потоках.
+    """
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._until = {}
+
+    def until(self, model, now):
+        with self._lock:
+            until = self._until.get(model)
+            if until is not None and now >= until:
+                del self._until[model]
+                return None
+            return until
+
+    def mark(self, model, now):
+        local = now.astimezone(QUOTA_RESET_TZ)
+        reset = (local + timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
+        with self._lock:
+            self._until[model] = reset
+        return reset
+
+
+_exhausted_models = ExhaustedModels()
+
+
+def _now():
+    return datetime.now(timezone.utc)
+
+
+def _gemini_error_body(error):
+    """Тело ответа Gemini из ошибки SDK: google.genai.errors.APIError.details."""
+    details = getattr(error, "details", None)
+    if not isinstance(details, dict):
+        return {}
+    body = details.get("error", details)
+    return body if isinstance(body, dict) else {}
+
+
+def _gemini_detail_items(error):
+    items = _gemini_error_body(error).get("details")
+    return [item for item in items if isinstance(item, dict)] if isinstance(items, list) else []
+
+
+def _gemini_daily_quota_exhausted(error):
+    for item in _gemini_detail_items(error):
+        violations = item.get("violations")
+        for violation in violations if isinstance(violations, list) else []:
+            quota_id = violation.get("quotaId") if isinstance(violation, dict) else None
+            if isinstance(quota_id, str) and DAILY_QUOTA_MARKER in quota_id.casefold():
+                return True
+    return False
+
+
+def _gemini_retry_delay(error):
+    """Сколько ждать минутный лимит: RetryInfo.retryDelay, не дольше MAX_RATE_LIMIT_WAIT_S."""
+    for item in _gemini_detail_items(error):
+        match = RETRY_DELAY.match(str(item.get("retryDelay", "")))
+        if match:
+            return min(float(match.group(1)), MAX_RATE_LIMIT_WAIT_S)
+    return DEFAULT_RATE_LIMIT_WAIT_S
+
+
 def _retry_model(error, model, attempt):
     """Повторить временный сбой, но не постоянный HTTP 4xx, кроме 429."""
     if attempt >= MAX_MODEL_ATTEMPTS:
@@ -146,12 +230,16 @@ def _retry_model(error, model, attempt):
     if isinstance(status, int) and status < 500 and status != 429:
         return False
     _log(f"повторяю {model}: попытка {attempt + 1}/{MAX_MODEL_ATTEMPTS}")
-    time.sleep(attempt)
+    time.sleep(RETRY_BACKOFF_S * attempt)
     return True
 
 
 def _chat_gemini(messages, temperature, on_model=None):
-    """Прямой Gemini: до трёх попыток каждой модели, затем следующая."""
+    """Прямой Gemini: модели по приоритету.
+
+    Временный сбой — до трёх попыток с растущей паузой; минутный лимит (429) — ждём
+    retryDelay на той же модели; суточная квота — модель пропускается до сброса квоты.
+    """
     from google import genai
     from google.genai import types
     system = "\n".join(m["content"] for m in messages if m.get("role") == "system")
@@ -171,28 +259,55 @@ def _chat_gemini(messages, temperature, on_model=None):
         ms = gemini_models()
         last_err = None
         for idx, m in enumerate(ms):
-            for attempt in range(1, MAX_MODEL_ATTEMPTS + 1):
-                try:
-                    _log(f"Gemini {m} (приоритет {idx + 1}/{len(ms)}, "
-                         f"попытка {attempt}/{MAX_MODEL_ATTEMPTS})")
-                    resp = client.models.generate_content(model=m, contents=user, config=cfg)
-                    text = resp.text
-                    if not isinstance(text, str) or not text.strip():
-                        raise RuntimeError("пустой ответ")
-                    if idx > 0:
-                        _log(f"успешно на резервной Gemini {m}")
-                    if on_model:
-                        on_model(f"Gemini API: {m}")
-                    return text
-                except Exception as e:
-                    last_err = e
-                    _log(f"ошибка Gemini {m}: {type(e).__name__}: {str(e)[:150]}")
-                    if _retry_model(e, m, attempt):
-                        continue
-                    break
+            until = _exhausted_models.until(m, _now())
+            if until is not None:
+                _log(f"пропускаю {m}: суточная квота исчерпана до "
+                     f"{until.astimezone(MSK):%d.%m %H:%M} МСК")
+                continue
+            text = _try_gemini_model(client, cfg, m, user, f"{idx + 1}/{len(ms)}")
+            if isinstance(text, str):
+                if idx > 0:
+                    _log(f"успешно на резервной Gemini {m}")
+                if on_model:
+                    on_model(f"Gemini API: {m}")
+                return text
+            last_err = text
             if idx + 1 < len(ms):
                 _log(f"переключаюсь на следующую Gemini: {ms[idx + 1]}")
         raise RuntimeError(f"все {len(ms)} Gemini-моделей не сработали; последняя: {last_err}")
+
+
+def _try_gemini_model(client, cfg, model, user, priority):
+    """Текст ответа модели или последняя ошибка, если пора переходить к следующей."""
+    attempt = 1
+    rate_limit_waits = 0
+    while True:
+        try:
+            _log(f"Gemini {model} (приоритет {priority}, попытка {attempt}/{MAX_MODEL_ATTEMPTS})")
+            text = client.models.generate_content(model=model, contents=user, config=cfg).text
+            if not isinstance(text, str) or not text.strip():
+                raise RuntimeError("пустой ответ")
+            return text
+        except Exception as e:
+            _log(f"ошибка Gemini {model}: {type(e).__name__}: {str(e)[:150]}")
+            if getattr(e, "code", None) == TOO_MANY_REQUESTS:
+                if _gemini_daily_quota_exhausted(e):
+                    until = _exhausted_models.mark(model, _now())
+                    _log(f"суточная квота {model} исчерпана — не вызываю до "
+                         f"{until.astimezone(MSK):%d.%m %H:%M} МСК")
+                    return e
+                rate_limit_waits += 1
+                if rate_limit_waits > MAX_RATE_LIMIT_WAITS:
+                    return e
+                wait = _gemini_retry_delay(e)
+                _log(f"лимит запросов {model}, жду {wait:.0f} с ({rate_limit_waits}/"
+                     f"{MAX_RATE_LIMIT_WAITS})")
+                time.sleep(wait)
+                continue
+            if _retry_model(e, model, attempt):
+                attempt += 1
+                continue
+            return e
 
 
 def _chat_openrouter(messages, temperature, timeout, on_model=None):

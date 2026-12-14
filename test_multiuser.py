@@ -1251,3 +1251,66 @@ def test_migration_from_legacy_vacancies_table(tmp_path):
     assert [r["published_at"] for r in storage.snapshot_vacancies(conn, 2, 10)] == ["2026-01-05"]
     assert conn.execute(
         "SELECT COUNT(*) c FROM sqlite_master WHERE name='vacancies_old'").fetchone()["c"] == 1
+
+
+@pytest.mark.parametrize(("changes", "expected_sections"), [
+    pytest.param({"entered": [("Git", 12, 26)], "exited": [], "changed": []},
+                 [("➕ Новые в топе", ["• Git: #12, 26 вакансий"])], id="entered-only"),
+    pytest.param({"entered": [], "exited": [("Fine-tuning", 13, 28)], "changed": []},
+                 [("➖ Выпали из топа", ["• Fine-tuning: было #13, 28 вакансий"])],
+                 id="exited-only"),
+    pytest.param({"entered": [], "exited": [], "changed": [("Python", 2, 78, 1, 99)]},
+                 [("📈 Заметно выросли", ["• Python: #2 → #1, 78 → 99 вакансий"])],
+                 id="rank-up"),
+    pytest.param({"entered": [], "exited": [], "changed": [("LLM", 1, 78, 2, 78)]},
+                 [("📉 Заметно упали", ["• LLM: #1 → #2, 78 → 78 вакансий"])],
+                 id="rank-down-same-count"),
+    pytest.param({"entered": [], "exited": [], "changed": [("RAG", 3, 56, 3, 65)]},
+                 [("📈 Заметно выросли", ["• RAG: #3 → #3, 56 → 65 вакансий"])],
+                 id="same-rank-more-vacancies"),
+    pytest.param({"entered": [], "exited": [], "changed": [("Go", 5, 40, 5, 30)]},
+                 [("📉 Заметно упали", ["• Go: #5 → #5, 40 → 30 вакансий"])],
+                 id="same-rank-fewer-vacancies"),
+    pytest.param({"entered": [("Git", 12, 26)], "exited": [("Fine-tuning", 13, 28)],
+                  "changed": [("LLM", 1, 78, 2, 78), ("Python", 2, 78, 1, 99)]},
+                 [("➕ Новые в топе", ["• Git: #12, 26 вакансий"]),
+                  ("➖ Выпали из топа", ["• Fine-tuning: было #13, 28 вакансий"]),
+                  ("📈 Заметно выросли", ["• Python: #2 → #1, 78 → 99 вакансий"]),
+                  ("📉 Заметно упали", ["• LLM: #1 → #2, 78 → 78 вакансий"])],
+                 id="all-sections-in-order"),
+])
+def test_top_change_text_groups_lines_under_section_titles(changes, expected_sections):
+    # Arrange
+    import bot
+    expected = ["🔔 Изменился топ требований: python / Россия"]
+    for title, lines in expected_sections:
+        expected += ["", title, *lines]
+    # Act
+    message = bot._top_change_text("python", "113", changes)
+    # Assert
+    assert message.split("\n") == expected, f"разделы уведомления: {message!r}"
+
+
+@pytest.mark.parametrize(("before", "after", "expected_notable"), [
+    pytest.param({"X": 30}, {"X": 33}, True, id="share-up-3pp"),
+    pytest.param({"X": 30}, {"X": 27}, True, id="share-down-3pp"),
+    pytest.param({"X": 30}, {"X": 32}, False, id="share-up-2pp"),
+    pytest.param({"X": 30}, {"X": 29}, False, id="share-down-1pp"),
+    pytest.param({"A": 50, "B": 49, "C": 48, "X": 47}, {"X": 47, "A": 46, "B": 45, "C": 44},
+                 True, id="rank-up-3"),
+    pytest.param({"A": 50, "B": 49, "X": 48}, {"X": 48, "A": 47, "B": 46},
+                 False, id="rank-up-2"),
+    pytest.param({"X": 50, "A": 49, "B": 48, "C": 47}, {"A": 52, "B": 51, "C": 50, "X": 49},
+                 True, id="rank-down-3"),
+])
+def test_top_change_keeps_only_notable_shifts(conn, before, after, expected_notable):
+    # Arrange
+    import analysis
+    query = {"query_text": "python", "area": "113", "method": "llm"}
+    storage.write_snapshot(conn, query, _result(100, before), [])
+    second_id = storage.write_snapshot(conn, query, _result(100, after), [])
+    # Act
+    changes = analysis.top_change(conn, "python", "113", second_id)
+    # Assert
+    notable = "X" in [entry[0] for entry in changes["changed"]]
+    assert notable is expected_notable, f"сдвиг X {before} → {after}: {changes['changed']}"

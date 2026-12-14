@@ -10,6 +10,11 @@ import storage
 
 MIN_SHARE = 0.02   # порог, чтобы технология считалась «появившейся»
 PP = 0.5           # порог движения доли, процентные пункты
+# Уведомление о смене топа: сдвиг внутри топа считается заметным, если доля
+# вакансий изменилась хотя бы на столько п.п. или место — хотя бы на столько позиций.
+# Мелкие колебания между сборами — в основном шум выборки и LLM-разметки.
+NOTABLE_SHARE_PP = 3.0
+NOTABLE_RANK_SHIFT = 3
 
 
 def _shares(conn, run_id):
@@ -79,6 +84,13 @@ def diff_since_last(conn, query, area, top_n):
             **_classify(_shares(conn, L["run_id"]), _shares(conn, P["run_id"]), top_n)}
 
 
+def _is_notable_shift(old_rank, new_rank, old_share, new_share):
+    share_shift_pp = abs(new_share - old_share) * 100
+    # допуск на погрешность float: 0.33 - 0.30 даёт 2.999… п.п.
+    return (share_shift_pp >= NOTABLE_SHARE_PP - 1e-9
+            or abs(new_rank - old_rank) >= NOTABLE_RANK_SHIFT)
+
+
 def top_change(conn, query, area, run_id, top_n=15):
     """Изменения мест и частот в топе конкретного нового снимка; None для первого."""
     previous = storage.previous_ok_snapshot(conn, query, area, run_id)
@@ -90,10 +102,13 @@ def top_change(conn, query, area, run_id, top_n=15):
                    key=lambda pair: (-pair[1]["df"], pair[0]))[:top_n]
     old = {name: (rank, stats["df"]) for rank, (name, stats) in enumerate(before, 1)}
     new = {name: (rank, stats["df"]) for rank, (name, stats) in enumerate(after, 1)}
+    old_share = {name: stats["share"] for name, stats in before}
+    new_share = {name: stats["share"] for name, stats in after}
     entered = [(name, *new[name]) for name in new.keys() - old.keys()]
     exited = [(name, *old[name]) for name in old.keys() - new.keys()]
     changed = [(name, *old[name], *new[name]) for name in new.keys() & old.keys()
-               if old[name] != new[name]]
+               if _is_notable_shift(old[name][0], new[name][0],
+                                    old_share[name], new_share[name])]
     entered.sort(key=lambda entry: entry[1])
     exited.sort(key=lambda entry: entry[1])
     changed.sort(key=lambda entry: entry[3])

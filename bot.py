@@ -1521,14 +1521,24 @@ async def _announce_result(app, job, res):
 def _top_change_text(query, area, changes):
     if not any(changes.values()):
         return None
-    lines = [f"🔔 Изменился топ требований: {query} / {_area_label(area)}"]
-    for name, rank, count in changes["entered"]:
-        lines.append(f"➕ {name[:65]}: #{rank}, {count} вакансий")
-    for name, rank, count in changes["exited"]:
-        lines.append(f"➖ {name[:65]}: было #{rank}, {count} вакансий")
+    rose, fell = [], []
     for name, old_rank, old_count, new_rank, new_count in changes["changed"]:
-        lines.append(f"↕️ {name[:65]}: #{old_rank} → #{new_rank}, "
-                     f"{old_count} → {new_count} вакансий")
+        line = (f"• {name[:65]}: #{old_rank} → #{new_rank}, "
+                f"{old_count} → {new_count} вакансий")
+        # выше место — рост; при том же месте решает число вакансий
+        (rose if (new_rank, -new_count) < (old_rank, -old_count) else fell).append(line)
+    sections = [
+        ("➕ Новые в топе", [f"• {name[:65]}: #{rank}, {count} вакансий"
+                            for name, rank, count in changes["entered"]]),
+        ("➖ Выпали из топа", [f"• {name[:65]}: было #{rank}, {count} вакансий"
+                              for name, rank, count in changes["exited"]]),
+        ("📈 Заметно выросли", rose),
+        ("📉 Заметно упали", fell),
+    ]
+    lines = [f"🔔 Изменился топ требований: {query} / {_area_label(area)}"]
+    for title, section_lines in sections:
+        if section_lines:
+            lines += ["", title, *section_lines]
     return "\n".join(lines)[:TG_LIMIT]
 
 
@@ -1752,7 +1762,7 @@ def main():
     user_dialogue = ConversationHandler(
         entry_points=[CommandHandler("start", cmd_start),
                       CallbackQueryHandler(ask_custom, pattern=r"^text:custom$"),
-                      CallbackQueryHandler(ask_edit_filter, pattern=r"^edit_filter$")],
+                      CallbackQueryHandler(ask_edit_filter, pattern=r"^(edit_filter|fc:edit:[0-9a-f]+)$")],
         states={AWAIT_INVITE: [MessageHandler(dialog_text, save_invite),
                                CommandHandler("cancel", cancel_invite)],
                 AWAIT_TEXT: [MessageHandler(dialog_text, save_custom)],

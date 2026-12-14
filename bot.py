@@ -200,7 +200,7 @@ def render_top(res, state):
     if res.get("error") == "no_data":
         le = res.get("last_error")
         extra = f"\nПоследняя ошибка: {le}" if le else ""
-        return [f"Данные ещё не собраны.{extra}\nНажмите ⟳ Собрать сейчас."]
+        return [f"Данные ещё не собраны.{extra}\nНажмите «⟳ Обновить данные» у фильтра."]
     snap = res["snapshot"]
     if snap["vacancy_count"] == 0:
         return ["По этому фильтру вакансий не найдено."]
@@ -241,7 +241,7 @@ def render_trend(res, state, title):
                 "Следующие сборы по сохранённому фильтру заполнят историю автоматически."]
     if res.get("error") == "need_two_snapshots":
         return ["Нужно минимум два сбора. Пока есть только один — подождите следующего "
-                "или нажмите ⟳ Собрать сейчас."]
+                "или нажмите «⟳ Обновить данные» у фильтра."]
     a, b = res["from"], res["to"]
     header = (f"{title}: {state['query_text']} / {_area_label(state['area'])}\n"
               f"{a['ts_msk']}  →  {b['ts_msk']}")
@@ -285,7 +285,7 @@ def _vacancy_list_button(i, group, run_id):
             return InlineKeyboardButton(_btn_label(i, row, len(group)),
                                         callback_data=f"vacg:{run_id}:{vacancy_id}:0")
     else:
-        callback = f"vac:{vacancy_id}"
+        callback = f"vacd:{run_id}:{vacancy_id}"
         if len(callback.encode()) <= InlineKeyboardButton.MAX_CALLBACK_DATA:
             return InlineKeyboardButton(_btn_label(i, row), callback_data=callback)
     return InlineKeyboardButton(_btn_label(i, row), url=_vac_url(row))
@@ -293,7 +293,7 @@ def _vacancy_list_button(i, group, run_id):
 
 def render_vacancies(groups, snap, state):
     if snap["vacancy_count"] == 0:
-        return ["По этому фильтру вакансий не найдено."], main_kb()
+        return ["По этому фильтру вакансий не найдено."], None
     if not groups:
         return [f"<pre>{_esc('В последнем снимке нет вакансий.')}</pre>"], None
     header = (f"Актуальные вакансии: {state['query_text']} / {_area_label(state['area'])}\n"
@@ -301,7 +301,7 @@ def render_vacancies(groups, snap, state):
               "Нажмите на позицию, чтобы открыть описание и ссылки.")
     kb_rows = [[_vacancy_list_button(i, group, snap["run_id"])]
                for i, group in enumerate(groups, 1)]
-    kb_rows.append([InlineKeyboardButton("⬅️ Меню", callback_data="home")])
+    kb_rows.append([InlineKeyboardButton("⚙️ Фильтры", callback_data="flt")])
     return [f"<pre>{_esc(header)}</pre>"], InlineKeyboardMarkup(kb_rows)
 
 
@@ -312,7 +312,7 @@ def _vacancy_description(row):
     return body[:2500] + "…" if len(body) > 2500 else body
 
 
-def render_vacancy_detail(row):
+def render_vacancy_detail(row, run_id=None):
     skills = []
     if row.get("key_skills_json"):
         try:
@@ -329,7 +329,7 @@ def render_vacancy_detail(row):
     lines.append(_vacancy_description(row))
     kb = InlineKeyboardMarkup([
         [InlineKeyboardButton("🔗 Открыть на hh.ru", url=_vac_url(row))],
-        [InlineKeyboardButton("⬅️ К списку", callback_data="vacs")],
+        [_back_to_list_button(run_id)],
     ])
     return _chunk(lines, ""), kb
 
@@ -350,8 +350,15 @@ def _vacancy_group_keyboard(group, run_id, page):
         navigation.append(InlineKeyboardButton("Следующие ➡️", callback_data=f"{page_callback}:{page + 1}"))
     if navigation:
         rows.append(navigation)
-    rows.append([InlineKeyboardButton("⬅️ К списку", callback_data="vacs")])
+    rows.append([_back_to_list_button(run_id)])
     return InlineKeyboardMarkup(rows)
+
+
+def _back_to_list_button(run_id):
+    # без снимка (старые кнопки vac:<id>) не знаем фильтр — ведём к карточкам
+    if run_id is None:
+        return InlineKeyboardButton("⚙️ Фильтры", callback_data="flt")
+    return InlineKeyboardButton("⬅️ К списку", callback_data=f"vacr:{run_id}")
 
 
 def render_vacancy_group(group, run_id):
@@ -362,35 +369,31 @@ def render_vacancy_group(group, run_id):
 
 
 # --- клавиатуры --------------------------------------------------------------
-def main_kb():
+def results_kb(query, area):
+    """Кнопки под результатом фильтра: следующие действия по этому же фильтру."""
     return InlineKeyboardMarkup([
-        [InlineKeyboardButton("📊 Топ требований", callback_data="top"),
-         InlineKeyboardButton("📋 Вакансии", callback_data="vacs")],
-        [InlineKeyboardButton("📈 Тренд за месяц", callback_data="trend"),
-         InlineKeyboardButton("🔁 Что изменилось", callback_data="diff")],
-        [InlineKeyboardButton("🧠 Проанализировать заново (LLM)", callback_data="re_llm")],
-        [InlineKeyboardButton("⚙️ Фильтры", callback_data="flt"),
-         InlineKeyboardButton("⟳ Загрузить свежие", callback_data="collect")],
+        [InlineKeyboardButton("📊 Топ", callback_data=_card_cb("top", query, area)),
+         InlineKeyboardButton("📋 Вакансии", callback_data=_card_cb("vacs", query, area))],
+        [InlineKeyboardButton("📈 Тренд", callback_data=_card_cb("trend", query, area)),
+         InlineKeyboardButton("🔁 Изменения", callback_data=_card_cb("diff", query, area))],
+        [InlineKeyboardButton("🧠 Пересчитать через LLM", callback_data=_card_cb("relm", query, area))],
+        [InlineKeyboardButton("⚙️ Фильтры", callback_data="flt")],
     ])
 
 
-# Нижняя клавиатура: те же действия, что в inline-меню, но всегда под рукой.
-# Нажатие приходит обычным текстом — отсюда и диспетчеризация по подписи.
+# Нижняя клавиатура: только вход в фильтры и статус. Действия живут в карточке
+# каждого фильтра. Нажатие приходит обычным текстом — отсюда диспетчеризация по подписи.
 REPLY_ACTIONS = {
-    "📊 Топ": "top",
-    "📋 Вакансии": "vacs",
-    "📈 Тренд": "trend",
-    "🔁 Изменения": "diff",
     "⚙️ Фильтры": "flt",
-    "⟳ Обновить": "collect",
     "ℹ️ Статус": "status",
 }
-REPLY_LAYOUT = [["📊 Топ", "📋 Вакансии"],
-                ["📈 Тренд", "🔁 Изменения"],
-                ["⚙️ Фильтры", "⟳ Обновить"],
-                ["ℹ️ Статус"]]
+REPLY_LAYOUT = [["⚙️ Фильтры", "ℹ️ Статус"]]
 ADMIN_BUTTON = "🛠 Админ"
 LEGACY_TRACK_BUTTON = "📌 Отслеживать"
+# кнопки прежней нижней клавиатуры: у кого она ещё не сменилась, нажатие
+# ведёт к карточкам фильтров и заменяет клавиатуру на новую
+LEGACY_REPLY_BUTTONS = ("📊 Топ", "📋 Вакансии", "📈 Тренд", "🔁 Изменения", "⟳ Обновить",
+                        LEGACY_TRACK_BUTTON)
 REPLY_ACTIONS[ADMIN_BUTTON] = "admin"  # кнопка видна только админам, но фильтр общий
 
 
@@ -415,12 +418,12 @@ def _filter_by_token(saved_filters, token):
     return next((pair for pair in saved_filters if _saved_filter_token(*pair) == token), None)
 
 
-# Карточка фильтра: отдельное сообщение на каждый сохранённый фильтр. Кнопки несут
-# токен своей пары, поэтому нажатие в старой карточке действует на её фильтр, а не
-# на тот, что выбран сейчас.
+# Карточка фильтра: отдельное сообщение на каждый сохранённый фильтр. Все фильтры
+# равноправны: кнопки карточки несут токен своей пары и действуют только на неё.
 CARD_PREFIX = "fc"
-CARD_ACTIONS = ("top", "vacs", "trend", "diff", "collect")
+CARD_ACTIONS = ("top", "vacs", "trend", "diff", "collect", "relm")
 CARD_CHAT_KEY = "filter_cards"  # chat_data: {"cards": {token: message_id}, "footer": message_id}
+SETTINGS_PREFIX = "set"
 AREA_CHOICES = (("all", "Весь мир"), ("113", "Россия"))
 PERIOD_CHOICES = (30, 60, 90)
 TOP_N_CHOICES = (10, 15, 30)
@@ -440,32 +443,18 @@ def _parse_card_cb(callback_data):
     return parts[1], parts[2], parts[3] if len(parts) == 4 else None
 
 
-def _is_active(state, query, area):
-    return state["query_text"] == query and str(state["area"]) == str(area)
-
-
-def filter_card_text(query, area, state, snapshot=None, collect_status=None):
-    active = _is_active(state, query, area)
-    lines = ["▶️ Активный фильтр" if active else "Фильтр",
-             f"🔍 {query} · {_area_label(area)}"]
+def filter_card_text(query, area, snapshot=None, collect_status=None):
+    lines = [f"🔍 {query} · {_area_label(area)}"]
     if snapshot is not None:
         lines.append(f"Данные от {snapshot['ts_msk']} · вакансий: {snapshot['vacancy_count']}")
     elif collect_status in ("queued", "running"):
         lines.append("Идёт первый сбор вакансий…")
     else:
         lines.append("Данных пока нет — нажмите «⟳ Обновить данные».")
-    if active:
-        lines.append(f"Тренд за {state['period_days']} дн. · топ-{state['top_n']}")
     return "\n".join(lines)
 
 
-def filter_card_kb(query, area, state):
-    if not _is_active(state, query, area):
-        return InlineKeyboardMarkup([
-            [InlineKeyboardButton("✅ Сделать активным", callback_data=_card_cb("use", query, area))],
-            [InlineKeyboardButton("✏️ Переименовать", callback_data=_card_cb("edit", query, area)),
-             InlineKeyboardButton("🗑 Удалить", callback_data=_card_cb("del", query, area))],
-        ])
+def filter_card_kb(query, area):
     return InlineKeyboardMarkup([
         [InlineKeyboardButton("📊 Топ", callback_data=_card_cb("top", query, area)),
          InlineKeyboardButton("📋 Вакансии", callback_data=_card_cb("vacs", query, area))],
@@ -474,12 +463,6 @@ def filter_card_kb(query, area, state):
         [InlineKeyboardButton("⟳ Обновить данные", callback_data=_card_cb("collect", query, area))],
         [InlineKeyboardButton(_mark(area, code, label), callback_data=_card_cb("area", query, area, code))
          for code, label in AREA_CHOICES],
-        [InlineKeyboardButton(_mark(state["period_days"], days, f"{days}д"),
-                              callback_data=_card_cb("period", query, area, days))
-         for days in PERIOD_CHOICES],
-        [InlineKeyboardButton(_mark(state["top_n"], size, f"топ-{size}"),
-                              callback_data=_card_cb("topn", query, area, size))
-         for size in TOP_N_CHOICES],
         [InlineKeyboardButton("✏️ Переименовать", callback_data=_card_cb("edit", query, area)),
          InlineKeyboardButton("🗑 Удалить", callback_data=_card_cb("del", query, area))],
     ])
@@ -492,12 +475,31 @@ def _confirm_delete_kb(query, area):
     ])
 
 
-LEGACY_FILTER_CALLBACKS = ("track", "delete_filter", "edit_area")
+def settings_text(has_filters):
+    first = ("Период тренда и размер топа — общие для всех фильтров (• — выбрано)."
+             if has_filters else NO_FILTERS_TEXT)
+    return first + "\nНовый фильтр — кнопкой ➕ Новый запрос."
+
+
+def settings_kb(state, has_filters=True):
+    rows = []
+    if has_filters:
+        rows += [
+            [InlineKeyboardButton(_mark(state["period_days"], days, f"тренд {days}д"),
+                                  callback_data=f"{SETTINGS_PREFIX}:period:{days}")
+             for days in PERIOD_CHOICES],
+            [InlineKeyboardButton(_mark(state["top_n"], size, f"топ-{size}"),
+                                  callback_data=f"{SETTINGS_PREFIX}:topn:{size}")
+             for size in TOP_N_CHOICES],
+        ]
+    rows.append([InlineKeyboardButton("➕ Новый запрос", callback_data="text:custom")])
+    return InlineKeyboardMarkup(rows)
+
+
+# callback_data прежних меню из истории чата: ведут к актуальным карточкам
+LEGACY_FILTER_CALLBACKS = ("track", "delete_filter", "edit_area", "top", "vacs", "trend",
+                           "diff", "collect", "re_llm", "home")
 LEGACY_FILTER_PREFIXES = ("saved:", "move:", "area:", "period:", "topn:", "text:")
-
-
-def new_filter_kb():
-    return InlineKeyboardMarkup([[InlineKeyboardButton("➕ Новый запрос", callback_data="text:custom")]])
 
 
 def _automatic_collect_mode():
@@ -515,47 +517,7 @@ def _rename_saved_filter(context, chat_id, old_query, old_area, new_query, new_a
     return status
 
 
-def _change_selected_area(context, chat_id, new_area):
-    conn = _conn(context)
-    st = _state(context, chat_id)
-    query, old_area = st["query_text"], str(st["area"])
-    if old_area == new_area:
-        return "unchanged"
-    saved = storage.user_saved_filters(conn, chat_id)
-    if (query, old_area) in saved:
-        if (query, new_area) in saved:
-            storage.set_chat_state(conn, chat_id, area=new_area)
-            return "selected"
-        return _rename_saved_filter(context, chat_id, query, old_area, query, new_area)
-    storage.set_chat_state(conn, chat_id, area=new_area, query_text="")
-    return "selected"
-
-
-def _select_python_filter(context, chat_id):
-    conn = _conn(context)
-    current_area = str(_state(context, chat_id)["area"])
-    saved = storage.user_saved_filters(conn, chat_id)
-    python_areas = [area for query, area in saved if query == "python"]
-    selected_area = (current_area if current_area in python_areas else
-                     python_areas[0] if python_areas else current_area)
-    storage.set_chat_state(conn, chat_id, query_text="python", area=selected_area)
-    if not python_areas:
-        storage.save_filter(conn, chat_id, "python", selected_area)
-
-
-def _select_remaining_filter(context, chat_id):
-    conn = _conn(context)
-    saved = storage.user_saved_filters(conn, chat_id)
-    if saved:
-        query, area = next(((query, area) for query, area in saved if query == "python"),
-                           saved[0])
-    else:
-        query, area = "", DEFAULT_AREA
-    storage.set_chat_state(conn, chat_id, query_text=query, area=area)
-
-
-NO_FILTERS_TEXT = "Фильтров пока нет. Создайте первый запрос:"
-ADD_FILTER_TEXT = "Добавить ещё один фильтр:"
+NO_FILTERS_TEXT = "Фильтров пока нет."
 FIRST_FILTER_PROMPT = ("Давайте настроим новый фильтр для поиска вакансий. "
                        "Напишите следующим сообщением ключевые слова для поиска вакансий")
 
@@ -570,7 +532,7 @@ def _state(context, chat_id):
 
 
 async def _save_and_collect_filter(context, chat_id, query_text):
-    area = str(_state(context, chat_id)["area"])
+    area = str(DEFAULT_AREA)  # регион меняется кнопкой в карточке фильтра
     queued = jobs.save_filter_and_enqueue(
         _conn(context), chat_id, query_text, area, _top_n_for(query_text, area),
         _automatic_collect_mode(), global_limit=LLM_QUOTA_GLOBAL,
@@ -589,16 +551,21 @@ async def _save_and_collect_filter(context, chat_id, query_text):
 
 
 # --- карточки фильтров -------------------------------------------------------
+def _view(context, chat_id, query, area):
+    """Состояние для показа результатов фильтра: его пара плюс общие период и топ."""
+    return {**_state(context, chat_id), "query_text": query, "area": str(area)}
+
+
 def _card_messages(context):
     return context.chat_data.setdefault(CARD_CHAT_KEY, {"cards": {}, "footer": None})
 
 
-def _card_payload(context, query, area, state):
+def _card_payload(context, query, area):
     conn = _conn(context)
     snapshot = storage.latest_ok_snapshot(conn, query, area)
     status = None if snapshot is not None else jobs.collect_status(conn, query, area)
-    return {"text": filter_card_text(query, area, state, snapshot, status),
-            "reply_markup": filter_card_kb(query, area, state)}
+    return {"text": filter_card_text(query, area, snapshot, status),
+            "reply_markup": filter_card_kb(query, area)}
 
 
 async def _delete_quietly(bot, chat_id, message_ids):
@@ -611,97 +578,89 @@ async def _delete_quietly(bot, chat_id, message_ids):
 
 
 async def _send_filter_cards(context, chat_id, extra_message_ids=()):
-    """Прислать по карточке на каждый фильтр; прошлый набор удалить, чтобы чат не засорялся."""
+    """Прислать по карточке на каждый фильтр и сообщение с общими настройками.
+
+    Прошлый набор удаляется, чтобы чат не засорялся.
+    """
     tracked = _card_messages(context)
     await _delete_quietly(context.bot, chat_id,
                           [*tracked["cards"].values(), tracked["footer"], *extra_message_ids])
     tracked["cards"], tracked["footer"] = {}, None
-    state = _state(context, chat_id)
     saved = storage.user_saved_filters(_conn(context), chat_id)
     for query, area in saved:
-        message = await context.bot.send_message(
-            chat_id, **_card_payload(context, query, area, state))
+        message = await context.bot.send_message(chat_id, **_card_payload(context, query, area))
         tracked["cards"][_saved_filter_token(query, area)] = message.message_id
     footer = await context.bot.send_message(
-        chat_id, ADD_FILTER_TEXT if saved else NO_FILTERS_TEXT, reply_markup=new_filter_kb())
+        chat_id, settings_text(bool(saved)),
+        reply_markup=settings_kb(_state(context, chat_id), bool(saved)))
     tracked["footer"] = footer.message_id
 
 
-async def _edit_card(context, chat_id, message_id, query, area, state):
-    try:
-        await context.bot.edit_message_text(
-            chat_id=chat_id, message_id=message_id, **_card_payload(context, query, area, state))
-    except TelegramError:
-        pass  # «message is not modified» или карточку уже удалили — обновлять нечего
-
-
-async def _run_card_action(context, chat_id, action):
+async def _run_card_action(context, chat_id, action, view):
     if action == "top":
-        await _do_top(context, chat_id)
+        await _do_top(context, chat_id, view)
     elif action == "vacs":
-        await _do_vacancies(context, chat_id)
+        await _do_vacancies(context, chat_id, view)
     elif action in ("trend", "diff"):
-        await _do_trend(context, chat_id, kind=action)
+        await _do_trend(context, chat_id, view, kind=action)
     elif action == "collect":
-        state = _state(context, chat_id)
-        await _submit(context, chat_id, "collect", state["query_text"], state["area"])
-
-
-def _choice(arg, choices):
-    return int(arg) if arg is not None and arg.isdecimal() and int(arg) in choices else None
+        await _submit(context, chat_id, "collect", view["query_text"], view["area"])
+    elif action == "relm":
+        await _reanalyze(context, chat_id, view, mode="llm")
 
 
 async def _on_card_callback(context, chat_id, callback_query):
-    """Нажатие в карточке: сначала фильтр карточки становится активным, затем действие."""
+    """Нажатие в карточке или под результатом: действие над фильтром из кнопки."""
     conn = _conn(context)
     pressed_id = callback_query.message.message_id
     parsed = _parse_card_cb(callback_query.data)
     saved = storage.user_saved_filters(conn, chat_id)
     pair = _filter_by_token(saved, parsed[1]) if parsed else None
     if pair is None:
+        # нажатое сообщение не удаляем: это может быть результат (топ, тренд) под кнопками
         await context.bot.send_message(
             chat_id, "Этот фильтр уже удалён или изменён — вот актуальный список.")
-        await _send_filter_cards(context, chat_id, [pressed_id])
+        await _send_filter_cards(context, chat_id)
         return
     action, _, arg = parsed
     query, area = pair
-    if action == "del":
+    if action in CARD_ACTIONS:
+        await _run_card_action(context, chat_id, action, _view(context, chat_id, query, area))
+    elif action == "del":
         await callback_query.edit_message_text(
             f"Удалить фильтр «{query}» · {_area_label(area)}? Сбор по нему прекратится.",
             reply_markup=_confirm_delete_kb(query, area))
-        return
-    before = _state(context, chat_id)
-    if action == "delok":
+    elif action == "delok":
         storage.delete_filter(conn, chat_id, query, area)
-        if _is_active(before, query, area):
-            _select_remaining_filter(context, chat_id)
         await _send_filter_cards(context, chat_id, [pressed_id])
+    elif action == "area" and arg in dict(AREA_CHOICES) and arg != str(area):
+        # регион входит в сам фильтр: пара переименовывается, у неё новый токен
+        status = _rename_saved_filter(context, chat_id, query, area, query, arg)
+        if status == "exists":
+            await context.bot.send_message(
+                chat_id, f"Фильтр «{query}» · {_area_label(arg)} уже есть.")
+        await _send_filter_cards(context, chat_id, [pressed_id])
+    else:
+        # «Отмена» удаления и кнопки прежних версий карточки — показать карточку заново
+        try:
+            await callback_query.edit_message_text(**_card_payload(context, query, area))
+        except TelegramError:
+            pass  # «message is not modified» — карточка уже актуальна
+
+
+async def _on_settings_callback(context, chat_id, callback_query):
+    """Общие настройки показа: период тренда и размер топа для всех фильтров."""
+    _, field, raw_value = (callback_query.data.split(":") + ["", ""])[:3]
+    choices = {"period": ("period_days", PERIOD_CHOICES), "topn": ("top_n", TOP_N_CHOICES)}
+    column, allowed = choices.get(field, (None, ()))
+    if column is None or not raw_value.isdecimal() or int(raw_value) not in allowed:
         return
-    if action == "show":
-        await _edit_card(context, chat_id, pressed_id, query, area, before)
-        return
-    if action not in ("use", "area", "period", "topn", *CARD_ACTIONS):
-        return
-    if not _is_active(before, query, area):
-        storage.set_chat_state(conn, chat_id, query_text=query, area=area)
-    if action == "area":
-        if arg in dict(AREA_CHOICES) and arg != str(area):
-            _change_selected_area(context, chat_id, arg)
-            # регион входит в сам фильтр: у пары новый токен, проще пересобрать набор
-            await _send_filter_cards(context, chat_id, [pressed_id])
-            return
-    elif action == "period" and _choice(arg, PERIOD_CHOICES):
-        storage.set_chat_state(conn, chat_id, period_days=_choice(arg, PERIOD_CHOICES))
-    elif action == "topn" and _choice(arg, TOP_N_CHOICES):
-        storage.set_chat_state(conn, chat_id, top_n=_choice(arg, TOP_N_CHOICES))
-    after = _state(context, chat_id)
-    if after != before or action == "use":
-        await _edit_card(context, chat_id, pressed_id, query, area, after)
-        previous = (before["query_text"], str(before["area"]))
-        previous_id = _card_messages(context)["cards"].get(_saved_filter_token(*previous))
-        if previous != pair and previous in saved and previous_id not in (None, pressed_id):
-            await _edit_card(context, chat_id, previous_id, *previous, after)
-    await _run_card_action(context, chat_id, action)
+    storage.set_chat_state(_conn(context), chat_id, **{column: int(raw_value)})
+    try:
+        await callback_query.edit_message_reply_markup(
+            reply_markup=settings_kb(_state(context, chat_id)))
+    except TelegramError:
+        pass  # то же значение выбрано повторно — клавиатура не изменилась
 
 
 async def _send_messages(bot, chat_id, messages, keyboard=None):
@@ -715,19 +674,21 @@ async def _send_messages(bot, chat_id, messages, keyboard=None):
 HELP = (
     "Бот анализирует требования вакансий hh.ru через LLM. Если модели недоступны, "
     "использует базовый словарный анализ.\n\n"
-    "📊 Топ требований — самые частые технологии сейчас\n"
+    "⚙️ Фильтры — по сообщению на каждый сохранённый запрос. Кнопки у фильтра:\n"
+    "📊 Топ — самые частые требования сейчас\n"
     "📋 Вакансии — список актуальных вакансий, по кнопке — подробности\n"
-    "📈 Тренд за месяц — что выросло/упало/появилось/исчезло\n"
-    "🔁 Что изменилось — дифф с прошлого сбора\n"
-    "⚙️ Фильтры — карточка на каждый сохранённый запрос; в активной — действия, "
-    "регион, период и размер топа\n"
-    "⟳ Загрузить свежие (кнопка) или /refresh — скачать свежие вакансии и пересчитать\n"
-    "🧠 Проанализировать заново (LLM) — пересчитать топ по уже загруженным, без hh\n"
-    "/reanalyze_llm, /reanalyze_basic — то же командой (LLM или по словарю)\n"
-    "По сохранённым фильтрам бот автоматически обновляет вакансии и сообщает об изменениях топа.\n\n"
+    "📈 Тренд — что выросло/упало/появилось/исчезло за период\n"
+    "🔁 Изменения — разница с прошлым сбором\n"
+    "⟳ Обновить данные — скачать свежие вакансии и пересчитать\n"
+    "Весь мир / Россия — регион фильтра; ✏️ — исправить запрос; 🗑 — удалить\n"
+    "Период тренда и размер топа общие для всех фильтров — они в последнем сообщении.\n\n"
+    "ℹ️ Статус — данные и расписание сбора по всем фильтрам, очередь и лимиты.\n"
+    "Все сохранённые фильтры обновляются автоматически по расписанию; "
+    "об изменениях топа бот сообщает сам.\n\n"
     "Сборы идут через общую очередь: если запрос уже считается для кого-то другого, "
     "вы просто подпишетесь на его результат."
 )
+CARDS_HINT = "Действия теперь у каждого фильтра — выберите нужный:"
 
 
 async def _send_with_reply_keyboard(context, chat_id, text):
@@ -740,28 +701,13 @@ async def cmd_help(update, context):
     await _send_with_reply_keyboard(context, update.effective_chat.id, HELP)
 
 
-async def cmd_top(update, context):
+async def cmd_filter_action(update, context):
+    """/top, /vacancies, /trend, /diff, /refresh, /reanalyze_*: действие выбирают в карточке."""
     if not await _pass(update, context):
         return
-    await _do_top(context, update.effective_chat.id)
-
-
-async def cmd_vacancies(update, context):
-    if not await _pass(update, context):
-        return
-    await _do_vacancies(context, update.effective_chat.id)
-
-
-async def cmd_trend(update, context):
-    if not await _pass(update, context):
-        return
-    await _do_trend(context, update.effective_chat.id, kind="trend")
-
-
-async def cmd_diff(update, context):
-    if not await _pass(update, context):
-        return
-    await _do_trend(context, update.effective_chat.id, kind="diff")
+    cid = update.effective_chat.id
+    await context.bot.send_message(cid, CARDS_HINT, reply_markup=reply_kb(cid))
+    await _send_filter_cards(context, cid)
 
 
 async def cmd_filters(update, context):
@@ -770,56 +716,58 @@ async def cmd_filters(update, context):
     await _send_filter_cards(context, update.effective_chat.id)
 
 
+def _next_collect_text(conn, query, area):
+    snapshot = storage.latest_ok_snapshot(conn, query, area)
+    finished = jobs.last_collect_finished(conn, query, area)
+    latest_times = ([datetime.fromisoformat(snapshot["ts_utc"])] if snapshot else [])
+    if finished:
+        latest_times.append(datetime.fromisoformat(finished))
+    if jobs.collect_status(conn, query, area) in ("queued", "running"):
+        return "сбор в очереди или в работе"
+    if latest_times:
+        due = (max(latest_times) + timedelta(seconds=TRACK_INTERVAL)).astimezone(storage.MSK)
+        return f"следующий сбор около {due:%d.%m %H:%M} МСК"
+    return "первый сбор ожидается"
+
+
+def _method_label(snapshot):
+    method = snapshot["method"] if "method" in snapshot.keys() and snapshot["method"] else "?"
+    return method.replace("basic", "словарь", 1) if method.startswith("basic") else method
+
+
+def filter_status_lines(conn, query, area, with_models=False):
+    lines = [f"🔍 {query} / {_area_label(area)}"]
+    snapshot = storage.latest_ok_snapshot(conn, query, area)
+    if snapshot:
+        lines.append(f"  данные от {snapshot['ts_msk']}: вакансий {snapshot['vacancy_count']} "
+                     f"(деталей {snapshot['enriched_count']}), анализ: {_method_label(snapshot)}")
+        if with_models and snapshot["method"] == "llm":
+            models = json.loads(snapshot["models_used_json"]) if snapshot["models_used_json"] else []
+            lines.append("  модели: " + (", ".join(models) if models else "не записаны"))
+    else:
+        lines.append("  данных пока нет")
+    lines.append(f"  {_next_collect_text(conn, query, area)}")
+    last = storage.last_snapshot(conn, query, area)
+    if last and last["status"] == "error":
+        lines.append(f"  ⚠️ последний сбор с ошибкой: {last['error']}")
+    return lines
+
+
 async def cmd_status(update, context):
     if not await _pass(update, context):
         return
     cid = update.effective_chat.id
     conn = _conn(context)
-    st = _state(context, cid)
-    L = storage.latest_ok_snapshot(conn, st["query_text"], st["area"])
-    last = storage.last_snapshot(conn, st["query_text"], st["area"])
     queued, running = jobs.queue_depth(conn)
     user_limit = _llm_quota_for(cid)
     left_user, left_global = storage.llm_quota_left(conn, cid, user_limit, LLM_QUOTA_GLOBAL)
-    tracked = jobs.user_tracked(conn, cid)
-    selected_query = (f"{st['query_text']} / {_area_label(st['area'])}"
-                      if st["query_text"] else "не выбран")
-    lines = [f"Ваш активный запрос: {selected_query}"]
-    if L:
-        method = L["method"] if "method" in L.keys() and L["method"] else "?"
-        lines.append(f"Последний сбор: {L['ts_msk']}; вакансий {L['vacancy_count']} "
-                     f"(деталей {L['enriched_count']}); метод: {method}")
-        if method == "llm":
-            models = json.loads(L["models_used_json"]) if L["models_used_json"] else []
-            lines.append("Модели анализа: " + (", ".join(models) if models else
-                         "не записаны для этого сбора"))
-        elif method.startswith("basic"):
-            lines.append("Модели анализа: не использовались (базовый режим)")
-    else:
-        lines.append("По этому запросу сборов ещё не было.")
-    if tracked:
-        lines.append("Отслеживаемые фильтры:")
-        for query, area in tracked:
-            snapshot = storage.latest_ok_snapshot(conn, query, area)
-            finished = jobs.last_collect_finished(conn, query, area)
-            latest_times = ([datetime.fromisoformat(snapshot["ts_utc"])] if snapshot else [])
-            if finished:
-                latest_times.append(datetime.fromisoformat(finished))
-            if jobs.collect_status(conn, query, area) in ("queued", "running"):
-                schedule = "сбор в очереди или в работе"
-            elif latest_times:
-                due = (max(latest_times) + timedelta(seconds=TRACK_INTERVAL)).astimezone(
-                    storage.MSK)
-                schedule = f"следующий сбор около {due:%d.%m %H:%M} МСК"
-            else:
-                schedule = "первый сбор ожидается"
-            lines.append(f"• {query} / {_area_label(area)} — {schedule}")
-    else:
-        lines.append("Сохранённых фильтров пока нет.")
+    saved = storage.user_saved_filters(conn, cid)
+    lines = [f"Фильтры ({len(saved)}):" if saved else "Сохранённых фильтров пока нет."]
+    for query, area in saved:
+        lines += filter_status_lines(conn, query, area, with_models=_is_admin(cid))
+    lines.append("")
     lines.append(f"Очередь: {queued} ждут, {running} в работе.")
     lines.append(f"Лимит ручных LLM-анализов на сегодня: осталось {left_user} из {user_limit}.")
-    if last and last["status"] == "error":
-        lines.append(f"⚠️ Последний сбор с ошибкой: {last['error']}")
     if left_global == 0:
         lines.append("Общий дневной лимит LLM исчерпан — считаем по словарю.")
     if _is_admin(cid):
@@ -830,7 +778,7 @@ async def cmd_status(update, context):
             providers.append("OpenRouter: " + ", ".join(llm.models()))
         lines.append(f"Режим ручного сбора: {os.environ.get('LLM_MODE', 'auto')}; "
                      + ("; ".join(providers) or "нет ключей (GEMINI/OPENROUTER)"))
-    await _send_messages(context.bot, cid, _chunk(lines, ""), main_kb())
+    await _send_messages(context.bot, cid, _chunk(lines, ""))
 
 
 def _top_n_for(query_text, area):
@@ -895,41 +843,13 @@ async def _submit(context, chat_id, kind, query_text, area, mode=None, announce=
     return True
 
 
-async def cmd_refresh(update, context):
-    """Принудительный сбор активного запроса (режим по умолчанию, LLM_MODE)."""
-    if not await _pass(update, context):
-        return
-    cid = update.effective_chat.id
-    st = _state(context, cid)
-    await _submit(context, cid, "collect", st["query_text"], st["area"])
-
-
-async def _reanalyze_active(context, chat_id, mode):
-    """Пересчитать топ активного запроса по сохранённым вакансиям — без загрузки из hh."""
-    st = _state(context, chat_id)
-    if not st["query_text"]:
-        await context.bot.send_message(chat_id, "Сначала создайте фильтр: ⚙️ Фильтры → ➕ Новый запрос.")
-        return
-    conn = _conn(context)
-    if not storage.latest_ok_snapshot(conn, st["query_text"], st["area"]):
+async def _reanalyze(context, chat_id, view, mode):
+    """Пересчитать топ фильтра по сохранённым вакансиям — без загрузки из hh."""
+    if not storage.latest_ok_snapshot(_conn(context), view["query_text"], view["area"]):
         await context.bot.send_message(
-            chat_id, "Нет сохранённых данных для пересчёта. Сначала соберите: ⟳ или /refresh.")
+            chat_id, "Нет сохранённых данных для пересчёта. Сначала нажмите «⟳ Обновить данные».")
         return
-    await _submit(context, chat_id, "reanalyze", st["query_text"], st["area"], mode=mode)
-
-
-async def cmd_reanalyze_llm(update, context):
-    """Пересчёт топа через LLM по сохранённым вакансиям (без загрузки из hh)."""
-    if not await _pass(update, context):
-        return
-    await _reanalyze_active(context, update.effective_chat.id, mode="llm")
-
-
-async def cmd_reanalyze_basic(update, context):
-    """Пересчёт топа базовым режимом (словарь) по сохранённым вакансиям (без загрузки)."""
-    if not await _pass(update, context):
-        return
-    await _reanalyze_active(context, update.effective_chat.id, mode="basic")
+    await _submit(context, chat_id, "reanalyze", view["query_text"], view["area"], mode=mode)
 
 
 async def cmd_collect(update, context):
@@ -1004,17 +924,13 @@ async def on_reply_button(update, context):
     if button_text == LEGACY_TRACK_BUTTON:
         await _show_automatic_tracking(context, cid)
         return
+    if button_text in LEGACY_REPLY_BUTTONS:
+        # прежняя нижняя кнопка: новая клавиатура приходит вместе с подсказкой
+        await context.bot.send_message(cid, CARDS_HINT, reply_markup=reply_kb(cid))
+        await _send_filter_cards(context, cid)
+        return ConversationHandler.END
     action = REPLY_ACTIONS.get(button_text)
-    if action == "top":
-        await _do_top(context, cid)
-    elif action == "vacs":
-        await _do_vacancies(context, cid)
-    elif action in ("trend", "diff"):
-        await _do_trend(context, cid, kind=action)
-    elif action == "collect":
-        st = _state(context, cid)
-        await _submit(context, cid, "collect", st["query_text"], st["area"])
-    elif action == "status":
+    if action == "status":
         await cmd_status(update, context)
     elif action == "flt":
         await _send_filter_cards(context, cid)
@@ -1031,7 +947,7 @@ def _snapshot_age(snapshot):
 
 
 async def _ensure_snapshot(context, chat_id, st):
-    """Вернуть снимок выбранного фильтра или объяснить, почему данных пока нет."""
+    """Вернуть снимок фильтра или объяснить, почему данных пока нет."""
     conn = _conn(context)
     query, area = st["query_text"], str(st["area"])
     if not query or (query, area) not in storage.user_saved_filters(conn, chat_id):
@@ -1051,9 +967,11 @@ async def _ensure_snapshot(context, chat_id, st):
             if status in ("queued", "running"):
                 message = "Первый сбор ещё не завершён, результаты появятся после анализа вакансий."
             elif status == "error":
-                message = "Не удалось собрать вакансии по этому фильтру. Нажмите «⟳ Обновить», чтобы повторить."
+                message = ("Не удалось собрать вакансии по этому фильтру. "
+                           "Нажмите «⟳ Обновить данные», чтобы повторить.")
             else:
-                message = "По этому фильтру ещё нет данных. Нажмите «⟳ Обновить», чтобы запустить сбор."
+                message = ("По этому фильтру ещё нет данных. "
+                           "Нажмите «⟳ Обновить данные», чтобы запустить сбор.")
             await context.bot.send_message(chat_id, message)
             return None
     if _snapshot_age(snapshot) >= CUSTOM_FRESH_SECONDS:
@@ -1063,31 +981,50 @@ async def _ensure_snapshot(context, chat_id, st):
     return snapshot
 
 
-async def _do_top(context, chat_id):
-    st = _state(context, chat_id)
-    if await _ensure_snapshot(context, chat_id, st) is None:
+async def _do_top(context, chat_id, view):
+    if await _ensure_snapshot(context, chat_id, view) is None:
         return
-    res = analysis.current_top(_conn(context), st["query_text"], st["area"], st["top_n"])
-    await _send_messages(context.bot, chat_id, render_top(res, st), main_kb())
+    res = analysis.current_top(_conn(context), view["query_text"], view["area"], view["top_n"])
+    await _send_messages(context.bot, chat_id, render_top(res, view),
+                         results_kb(view["query_text"], view["area"]))
 
 
-async def _do_vacancies(context, chat_id):
-    st = _state(context, chat_id)
-    snapshot = await _ensure_snapshot(context, chat_id, st)
+async def _do_vacancies(context, chat_id, view):
+    snapshot = await _ensure_snapshot(context, chat_id, view)
     if snapshot is None:
         return
     groups = storage.snapshot_vacancy_groups(_conn(context), snapshot["run_id"], VACS_LIST_N)
-    msgs, kb = render_vacancies(groups, snapshot, st)
+    msgs, kb = render_vacancies(groups, snapshot, view)
     await _send_messages(context.bot, chat_id, msgs, kb)
 
 
-async def _do_vacancy_detail(context, chat_id, vac_id):
+async def _do_vacancies_of_run(context, chat_id, data):
+    """«⬅️ К списку»: список вакансий фильтра, к которому относится снимок кнопки."""
+    run_id_text = data.partition(":")[2]
+    snapshot = (storage.get_snapshot(_conn(context), int(run_id_text))
+                if run_id_text.isascii() and run_id_text.isdecimal() and len(run_id_text) < 19
+                else None)
+    if snapshot is None:
+        await context.bot.send_message(chat_id, "Снимок не найден — откройте вакансии из фильтра.")
+        await _send_filter_cards(context, chat_id)
+        return
+    view = _view(context, chat_id, snapshot["query_text"], snapshot["area"])
+    await _do_vacancies(context, chat_id, view)
+
+
+async def _do_vacancy_detail(context, chat_id, data):
+    """vacd:<run_id>:<vac_id> — из списка снимка; vac:<vac_id> — старые кнопки."""
+    run_id = None
+    if data.startswith("vacd:"):
+        run_id_text, _, vac_id = data[len("vacd:"):].partition(":")
+        run_id = int(run_id_text) if run_id_text.isascii() and run_id_text.isdecimal() else None
+    else:
+        vac_id = data.split(":", 1)[1]
     row = storage.get_vacancy(_conn(context), vac_id)
     if not row:
-        await context.bot.send_message(
-            chat_id, "Вакансия не найдена (снимок мог обновиться).", reply_markup=main_kb())
+        await context.bot.send_message(chat_id, "Вакансия не найдена (снимок мог обновиться).")
         return
-    msgs, kb = render_vacancy_detail(row)
+    msgs, kb = render_vacancy_detail(row, run_id)
     await _send_messages(context.bot, chat_id, msgs, kb)
 
 
@@ -1106,33 +1043,29 @@ async def _do_vacancy_group(context, chat_id, callback_query):
             pass
     if not group or page * VACS_GROUP_PAGE_SIZE >= len(group):
         await context.bot.send_message(
-            chat_id, "Публикации недоступны. Откройте список вакансий заново.", reply_markup=main_kb())
+            chat_id, "Публикации недоступны. Откройте список вакансий заново.")
         return
     if action == "vacgp":
         await callback_query.edit_message_reply_markup(
             reply_markup=_vacancy_group_keyboard(group, run_id, page))
         return
     if len(group) == 1:
-        msgs, kb = render_vacancy_detail(group[0])
+        msgs, kb = render_vacancy_detail(group[0], run_id)
     else:
         msgs, kb = render_vacancy_group(group, run_id)
     await _send_messages(context.bot, chat_id, msgs, kb)
 
 
-async def _do_trend(context, chat_id, kind):
-    st = _state(context, chat_id)
-    if not st["query_text"]:
-        await context.bot.send_message(chat_id, "Сначала создайте фильтр: ⚙️ Фильтры → ➕ Новый запрос.")
-        return
+async def _do_trend(context, chat_id, view, kind):
     conn = _conn(context)
+    query, area = view["query_text"], view["area"]
     if kind == "diff":
-        res = analysis.diff_since_last(conn, st["query_text"], st["area"], st["top_n"])
-        msgs = render_trend(res, st, "Изменения с прошлого сбора")
+        res = analysis.diff_since_last(conn, query, area, view["top_n"])
+        msgs = render_trend(res, view, "Изменения с прошлого сбора")
     else:
-        res = analysis.month_trend(conn, st["query_text"], st["area"],
-                                   st["period_days"], st["top_n"])
-        msgs = render_trend(res, st, f"Тренд за {st['period_days']}д")
-    await _send_messages(context.bot, chat_id, msgs, main_kb())
+        res = analysis.month_trend(conn, query, area, view["period_days"], view["top_n"])
+        msgs = render_trend(res, view, f"Тренд за {view['period_days']}д")
+    await _send_messages(context.bot, chat_id, msgs, results_kb(query, area))
 
 
 # --- callbacks ---------------------------------------------------------------
@@ -1146,39 +1079,24 @@ async def on_callback(update, context):
     _touch(context, cid, update.effective_user)
     data = q.data
 
-    if data == "top":
-        await _do_top(context, cid)
-    elif data == "vacs":
-        await _do_vacancies(context, cid)
-    elif data.startswith("vac:"):
-        await _do_vacancy_detail(context, cid, data.split(":", 1)[1])
+    if data.startswith(f"{CARD_PREFIX}:"):
+        await _on_card_callback(context, cid, q)
+    elif data.startswith(f"{SETTINGS_PREFIX}:"):
+        await _on_settings_callback(context, cid, q)
+    elif data.startswith(("vac:", "vacd:")):
+        await _do_vacancy_detail(context, cid, data)
+    elif data.startswith("vacr:"):
+        await _do_vacancies_of_run(context, cid, data)
     elif data.startswith(("vacg:", "vacgp:")):
         await _do_vacancy_group(context, cid, q)
-    elif data == "trend":
-        await _do_trend(context, cid, kind="trend")
-    elif data == "diff":
-        await _do_trend(context, cid, kind="diff")
-    elif data == "collect":
-        st = _state(context, cid)
-        await _submit(context, cid, "collect", st["query_text"], st["area"])
-    elif data == "re_llm":
-        await _reanalyze_active(context, cid, mode="llm")
-    elif data.startswith(f"{CARD_PREFIX}:"):
-        await _on_card_callback(context, cid, q)
     elif data.startswith("adm:"):
         await _on_admin_callback(update, context, cid, data[len("adm:"):])
     elif data == "flt":
         await _send_filter_cards(context, cid)
-    elif data == "home":
-        st = _state(context, cid)
-        query, area = st["query_text"], _area_label(st["area"])
-        text = (f"Активный фильтр: «{query}» / {area}" if query
-                else "Сначала заведите фильтр для вакансий.")
-        await q.edit_message_text(text, reply_markup=main_kb())
     elif data in LEGACY_FILTER_CALLBACKS or data.startswith(LEGACY_FILTER_PREFIXES):
-        # кнопки старого общего меню фильтров из истории чата
-        await context.bot.send_message(cid, "Меню фильтров обновилось — вот актуальные карточки.")
-        await _send_filter_cards(context, cid, [q.message.message_id])
+        # кнопки прежних меню из истории чата: действовали на «активный» фильтр
+        await context.bot.send_message(cid, "Меню обновилось. " + CARDS_HINT)
+        await _send_filter_cards(context, cid)
 
 
 # --- ConversationHandler: свой запрос ---------------------------------------
@@ -1202,12 +1120,8 @@ async def ask_edit_filter(update, context):
     await q.answer()
     saved = storage.user_saved_filters(_conn(context), cid)
     parsed = _parse_card_cb(q.data)
-    if parsed is None:  # старая кнопка «✏️» правила выбранный фильтр
-        st = _state(context, cid)
-        pair = (st["query_text"], str(st["area"]))
-        pair = pair if pair in saved else None
-    else:
-        pair = _filter_by_token(saved, parsed[1])
+    # старая кнопка «✏️» без токена правила «активный» фильтр — его больше нет
+    pair = _filter_by_token(saved, parsed[1]) if parsed else None
     if pair is None:
         await q.message.reply_text("Фильтр уже удалён или изменён. Откройте ⚙️ Фильтры заново.")
         return ConversationHandler.END
@@ -1280,9 +1194,6 @@ async def cmd_start(update, context):
         if not saved:
             await update.message.reply_text(FIRST_FILTER_PROMPT)
             return AWAIT_TEXT
-        state = _state(context, cid)
-        if (state["query_text"], str(state["area"])) not in saved:
-            _select_remaining_filter(context, cid)
         await _send_with_reply_keyboard(context, cid, HELP)
         return ConversationHandler.END
     await update.message.reply_text(NEED_INVITE)
@@ -1508,14 +1419,16 @@ async def _announce_result(app, job, res):
     else:
         head = f"Пересчитано [{res.get('method', '?')}]: {what}, вакансий {res['n']}."
     await _notify(app.bot, conn, chat_ids, head)
+    # наблюдатели задачи — те, кто сам запросил сбор или пересчёт (плановые сборы
+    # без наблюдателей), поэтому готовый топ шлём каждому из них
     for cid in chat_ids:
         if not _can_receive(conn, cid):
             continue
-        st = storage.get_chat_state(conn, cid, STATE_DEFAULTS)
-        if st["query_text"] != job["query_text"] or str(st["area"]) != str(job["area"]):
-            continue  # пользователь уже переключился на другой запрос — топ не навязываем
-        top = analysis.current_top(conn, job["query_text"], job["area"], st["top_n"])
-        await _send_messages(app.bot, cid, render_top(top, st), main_kb())
+        view = {**storage.get_chat_state(conn, cid, STATE_DEFAULTS),
+                "query_text": job["query_text"], "area": str(job["area"])}
+        top = analysis.current_top(conn, job["query_text"], job["area"], view["top_n"])
+        await _send_messages(app.bot, cid, render_top(top, view),
+                             results_kb(job["query_text"], job["area"]))
 
 
 def _top_change_text(query, area, changes):
@@ -1688,16 +1601,8 @@ def _seed_users(conn):
 
 
 USER_COMMANDS = [
-    BotCommand("top", "Топ требований"),
-    BotCommand("vacancies", "Актуальные вакансии"),
-    BotCommand("trend", "Тренд за месяц"),
-    BotCommand("diff", "Что изменилось"),
-    BotCommand("filters", "Фильтры"),
-    BotCommand("refresh", "Обновить данные (сбор сейчас)"),
-    BotCommand("reanalyze_llm", "Пересчитать топ через LLM (без загрузки)"),
-    BotCommand("reanalyze_basic", "Пересчитать топ по словарю (без загрузки)"),
-    BotCommand("tracked", "Сохранённые фильтры"),
-    BotCommand("status", "Статус и лимиты"),
+    BotCommand("filters", "Фильтры и действия по ним"),
+    BotCommand("status", "Статус всех фильтров и лимиты"),
     BotCommand("help", "Справка"),
 ]
 
@@ -1755,9 +1660,12 @@ def main():
     # Нажатие нижней кнопки — обычный текст. Из состояний диалогов его надо исключить,
     # иначе «📊 Топ» уйдёт в поисковый запрос или в поле инвайт-кода; в fallbacks кнопка
     # выполняет действие и закрывает диалог.
-    button_filter = filters.Text([*REPLY_ACTIONS, LEGACY_TRACK_BUTTON])
+    button_filter = filters.Text([*REPLY_ACTIONS, *LEGACY_REPLY_BUTTONS])
     dialog_text = filters.TEXT & ~filters.COMMAND & ~button_filter
-    button_fallback = MessageHandler(filters.Text(list(REPLY_ACTIONS)), on_reply_button)
+    # «📌 Отслеживать» посреди ввода запроса диалог не прерывает — как и раньше
+    dialog_breaking = [*REPLY_ACTIONS, *(text for text in LEGACY_REPLY_BUTTONS
+                                         if text != LEGACY_TRACK_BUTTON)]
+    button_fallback = MessageHandler(filters.Text(dialog_breaking), on_reply_button)
 
     user_dialogue = ConversationHandler(
         entry_points=[CommandHandler("start", cmd_start),
@@ -1773,15 +1681,11 @@ def main():
     )
     app.add_handler(user_dialogue)
     app.add_handler(CommandHandler("help", cmd_help))
-    app.add_handler(CommandHandler("top", cmd_top))
-    app.add_handler(CommandHandler("vacancies", cmd_vacancies))
-    app.add_handler(CommandHandler("trend", cmd_trend))
-    app.add_handler(CommandHandler("diff", cmd_diff))
+    # прежние команды действий: без активного фильтра ведут к карточкам
+    app.add_handler(CommandHandler(["top", "vacancies", "trend", "diff", "refresh",
+                                    "reanalyze_llm", "reanalyze_basic"], cmd_filter_action))
     app.add_handler(CommandHandler("filters", cmd_filters))
     app.add_handler(CommandHandler("status", cmd_status))
-    app.add_handler(CommandHandler("refresh", cmd_refresh))
-    app.add_handler(CommandHandler("reanalyze_llm", cmd_reanalyze_llm))
-    app.add_handler(CommandHandler("reanalyze_basic", cmd_reanalyze_basic))
     app.add_handler(CommandHandler(["track", "untrack"], cmd_legacy_track))
     app.add_handler(CommandHandler("tracked", cmd_tracked))
     app.add_handler(CommandHandler("collect", cmd_collect))

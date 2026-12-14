@@ -333,9 +333,9 @@ def test_invite_routes_next_message_to_filter_and_starts_llm_collection(conn, mo
     assert messages[2] == prompt, f"неверный ответ после инвайта: {messages[2]}"
     assert messages[3] == messages[7] == "Сохранённые фильтры отслеживаются автоматически.", messages
     assert "Сбор вакансий и анализ требований поставлены в очередь." in messages[4], messages
-    assert messages[5].startswith("▶️ Активный фильтр\n🔍 golang backend ·"), (
+    assert messages[5].startswith("🔍 golang backend ·"), (
         f"после создания фильтра не пришла его карточка: {messages[5]}")
-    assert messages[6] == bot.ADD_FILTER_TEXT, messages
+    assert messages[6] == bot.settings_text(True), messages
     assert all("Анализ требований вакансий hh.ru.\nВыберите действие:" not in text
                for text in messages), messages
     pair = ("golang backend", bot.DEFAULT_AREA)
@@ -481,7 +481,7 @@ def test_change_region_replaces_saved_filter_and_preserves_tracking(conn, monkey
     monkeypatch.setattr(bot, "_wake_workers", lambda context: None)
     context = SimpleNamespace(application=SimpleNamespace(bot_data={"conn": conn}))
     # Act
-    status = bot._change_selected_area(context, 1, "all")
+    status = bot._rename_saved_filter(context, 1, "ai ии", "113", "ai ии", "all")
     # Assert
     assert status == "renamed", f"регион не изменён: {status}"
     assert storage.user_saved_filters(conn, 1) == [("ai ии", "all")], (
@@ -490,94 +490,6 @@ def test_change_region_replaces_saved_filter_and_preserves_tracking(conn, monkey
         "отслеживание осталось на старом регионе")
     queued = conn.execute("SELECT query_text,area FROM jobs WHERE status='queued'").fetchall()
     assert [tuple(row) for row in queued] == [("ai ии", "all")], queued
-
-
-def test_select_python_uses_existing_saved_pair(conn):
-    # Arrange
-    import bot
-    storage.get_chat_state(conn, 1, bot.STATE_DEFAULTS)
-    storage.save_filter(conn, 1, "python", "113")
-    storage.save_filter(conn, 1, "ai ии", "all")
-    storage.set_chat_state(conn, 1, query_text="ai ии", area="all")
-    context = SimpleNamespace(application=SimpleNamespace(bot_data={"conn": conn}))
-    # Act
-    bot._select_python_filter(context, 1)
-    state = storage.get_chat_state(conn, 1, bot.STATE_DEFAULTS)
-    # Assert
-    assert (state["query_text"], state["area"]) == ("python", "113"), state
-    assert storage.user_saved_filters(conn, 1) == [("python", "113"), ("ai ии", "all")], (
-        "выбор python создал лишний фильтр")
-
-
-def test_delete_selects_saved_python_with_its_region(conn):
-    # Arrange
-    import bot
-    storage.get_chat_state(conn, 1, bot.STATE_DEFAULTS)
-    storage.save_filter(conn, 1, "python", "all")
-    storage.save_filter(conn, 1, "агент", "113")
-    storage.set_chat_state(conn, 1, query_text="агент", area="113")
-    context = SimpleNamespace(application=SimpleNamespace(bot_data={"conn": conn}))
-    # Act
-    storage.delete_filter(conn, 1, "агент", "113")
-    bot._select_remaining_filter(context, 1)
-    state = storage.get_chat_state(conn, 1, bot.STATE_DEFAULTS)
-    # Assert
-    assert (state["query_text"], state["area"]) == ("python", "all"), state
-
-
-def test_delete_uses_default_only_when_no_saved_filters_remain(conn):
-    # Arrange
-    import bot
-    storage.get_chat_state(conn, 1, bot.STATE_DEFAULTS)
-    storage.save_filter(conn, 1, "агент", "all")
-    storage.set_chat_state(conn, 1, query_text="агент", area="all")
-    context = SimpleNamespace(application=SimpleNamespace(bot_data={"conn": conn}))
-    # Act
-    storage.delete_filter(conn, 1, "агент", "all")
-    bot._select_remaining_filter(context, 1)
-    state = storage.get_chat_state(conn, 1, bot.STATE_DEFAULTS)
-    # Assert
-    assert (state["query_text"], state["area"]) == ("", bot.DEFAULT_AREA), state
-
-
-def test_python_filter_can_move_to_world(conn, monkeypatch):
-    # Arrange
-    import bot
-    storage.get_chat_state(conn, 1, bot.STATE_DEFAULTS)
-    storage.save_filter(conn, 1, "python", "113")
-    storage.set_chat_state(conn, 1, query_text="python")
-    jobs.track(conn, "python", "113", 0)
-    jobs.track(conn, "python", "113", 1)
-    monkeypatch.setattr(bot, "_wake_workers", lambda context: None)
-    context = SimpleNamespace(application=SimpleNamespace(bot_data={"conn": conn}))
-    # Act
-    status = bot._change_selected_area(context, 1, "all")
-    # Assert
-    assert status == "renamed", f"python не переключился на весь мир: {status}"
-    assert storage.user_saved_filters(conn, 1) == [("python", "all")], (
-        "остался лишний фильтр python / Россия")
-    assert jobs.user_tracked(conn, 1) == [("python", "all")], (
-        "пользовательское отслеживание не перенеслось")
-    assert jobs.subscribers(conn, "python", "113") == [], (
-        "системный фильтр не должен учитываться как подписчик")
-
-
-def test_region_button_selects_existing_pair_instead_of_merging(conn):
-    # Arrange
-    import bot
-    storage.get_chat_state(conn, 1, bot.STATE_DEFAULTS)
-    storage.save_filter(conn, 1, "ai ии", "113")
-    storage.save_filter(conn, 1, "ai ии", "all")
-    storage.set_chat_state(conn, 1, query_text="ai ии", area="113")
-    context = SimpleNamespace(application=SimpleNamespace(bot_data={"conn": conn}))
-    # Act
-    status = bot._change_selected_area(context, 1, "all")
-    state = storage.get_chat_state(conn, 1, bot.STATE_DEFAULTS)
-    # Assert
-    assert status == "selected", f"существующая пара не выбрана: {status}"
-    assert state["area"] == "all", state
-    assert storage.user_saved_filters(conn, 1) == [("ai ии", "113"), ("ai ии", "all")], (
-        "существующие разные пары должны сохраниться")
 
 
 @pytest.mark.parametrize(("area", "expected_area"), [
@@ -961,8 +873,8 @@ def _snapshot(conn, query, rows, area="113"):
                  "Первый сбор ещё не завершён", id="queued"),
     pytest.param("running", "Первый сбор ещё не завершён",
                  "Первый сбор ещё не завершён", id="running"),
-    pytest.param("error", "Нажмите «⟳ Обновить», чтобы повторить.",
-                 "Нажмите «⟳ Обновить», чтобы повторить.", id="collection-failed"),
+    pytest.param("error", "Нажмите «⟳ Обновить данные», чтобы повторить.",
+                 "Нажмите «⟳ Обновить данные», чтобы повторить.", id="collection-failed"),
     pytest.param("empty", "По этому фильтру вакансий не найдено.",
                  "По этому фильтру вакансий не найдено.", id="successful-empty-snapshot"),
     pytest.param("ready", "Топ требований: golang", "Актуальные вакансии: golang",
@@ -994,8 +906,9 @@ def test_top_and_vacancies_report_selected_filter_state(conn, monkeypatch, phase
     queue_before = jobs.queue_depth(conn)
 
     # Act
-    asyncio.run(bot._do_top(context, chat_id))
-    asyncio.run(bot._do_vacancies(context, chat_id))
+    view = {**bot.STATE_DEFAULTS, "query_text": query, "area": area}
+    asyncio.run(bot._do_top(context, chat_id, view))
+    asyncio.run(bot._do_vacancies(context, chat_id, view))
 
     # Assert
     messages = [_telegram_text(call) for call in send.await_args_list]

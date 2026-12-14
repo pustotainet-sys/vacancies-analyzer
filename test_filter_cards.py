@@ -1,4 +1,4 @@
-"""Карточки фильтров: отдельное сообщение на фильтр, действия в активной карточке."""
+"""Карточки фильтров: отдельное сообщение на фильтр, все фильтры равноправны."""
 
 import asyncio
 import itertools
@@ -9,9 +9,11 @@ from unittest.mock import AsyncMock
 import pytest
 
 import bot
+import jobs
 import storage
 
 CHAT_ID = 42
+FULL_CARD_ACTIONS = ["top", "vacs", "trend", "diff", "collect", "area", "area", "edit", "del"]
 
 
 def _fake_bot():
@@ -35,11 +37,9 @@ def chat():
         yield conn, context
 
 
-def _save(conn, *pairs, active=None):
+def _save(conn, *pairs):
     for query, area in pairs:
         storage.save_filter(conn, CHAT_ID, query, area)
-    if active is not None:
-        storage.set_chat_state(conn, CHAT_ID, query_text=active[0], area=active[1])
 
 
 def _state(conn):
@@ -64,85 +64,69 @@ def _sent_texts(context):
             for call in context.bot.send_message.await_args_list]
 
 
-STATE = {"query_text": "python", "area": "all", "period_days": 30, "top_n": 15}
-
-
-@pytest.mark.parametrize(("query", "area", "expected_actions"), [
-    pytest.param("python", "all", ["top", "vacs", "trend", "diff", "collect", "area", "area",
-                                   "period", "period", "period", "topn", "topn", "topn",
-                                   "edit", "del"], id="active-has-all-actions"),
-    pytest.param("python", "113", ["use", "edit", "del"], id="same-query-other-region"),
-    pytest.param("golang", "all", ["use", "edit", "del"], id="other-query"),
+@pytest.mark.parametrize(("query", "area"), [
+    pytest.param("python", "all", id="world"),
+    pytest.param("python", "113", id="russia"),
+    pytest.param("агентные системы", "all", id="cyrillic"),
+    pytest.param("x" * 64, "113", id="longest-query"),
 ])
-def test_card_keyboard_depends_on_active(query, area, expected_actions):
+def test_every_card_has_full_action_set_bound_to_its_filter(query, area):
     # Arrange
     token = bot._saved_filter_token(query, area)
     # Act
-    callbacks = _callbacks(bot.filter_card_kb(query, area, STATE))
+    callbacks = _callbacks(bot.filter_card_kb(query, area))
     # Assert
     actions = [bot._parse_card_cb(data)[0] for data in callbacks]
-    assert actions == expected_actions, f"набор кнопок карточки: {actions}"
+    assert actions == FULL_CARD_ACTIONS, f"набор кнопок карточки: {actions}"
     assert all(bot._parse_card_cb(data)[1] == token for data in callbacks), (
         f"кнопка карточки привязана к чужому фильтру: {callbacks}")
     assert all(len(data.encode()) <= 64 for data in callbacks), callbacks
 
 
-@pytest.mark.parametrize(("query", "area", "expected_lines"), [
-    pytest.param("python", "all", ["▶️ Активный фильтр", "🔍 python · Весь мир",
-                                   "Тренд за 30 дн. · топ-15"], id="active-shows-settings"),
-    pytest.param("golang", "113", ["Фильтр", "🔍 golang · Россия"], id="inactive-is-compact"),
-])
-def test_card_text_marks_active_filter(query, area, expected_lines):
-    # Arrange
-    snapshot = {"ts_msk": "14.12 11:50", "vacancy_count": 512}
-    # Act
-    text = bot.filter_card_text(query, area, STATE, snapshot)
-    # Assert
-    lines = text.splitlines()
-    assert all(line in lines for line in expected_lines), f"текст карточки: {lines}"
-    assert "Данные от 14.12 11:50 · вакансий: 512" in lines, lines
-    assert ("Тренд за 30 дн. · топ-15" in lines) == (query == "python"), lines
-
-
 @pytest.mark.parametrize(("snapshot", "status", "expected"), [
+    pytest.param({"ts_msk": "14.12 11:50", "vacancy_count": 512}, None,
+                 "Данные от 14.12 11:50 · вакансий: 512", id="has-data"),
     pytest.param(None, "running", "Идёт первый сбор вакансий…", id="running"),
     pytest.param(None, "queued", "Идёт первый сбор вакансий…", id="queued"),
     pytest.param(None, None, "Данных пока нет — нажмите «⟳ Обновить данные».", id="no-data"),
     pytest.param(None, "error", "Данных пока нет — нажмите «⟳ Обновить данные».", id="error"),
 ])
-def test_card_text_explains_missing_data(snapshot, status, expected):
+def test_card_text_shows_filter_and_data_state(snapshot, status, expected):
     # Act
-    text = bot.filter_card_text("python", "all", STATE, snapshot, status)
+    lines = bot.filter_card_text("python", "all", snapshot, status).splitlines()
     # Assert
-    assert expected in text.splitlines(), text
+    assert lines == ["🔍 python · Весь мир", expected], f"текст карточки: {lines}"
 
 
-@pytest.mark.parametrize(("pairs", "expected_footer"), [
-    pytest.param([], bot.NO_FILTERS_TEXT, id="no-filters"),
-    pytest.param([("python", "all")], bot.ADD_FILTER_TEXT, id="one-filter"),
-    pytest.param([("python", "all"), ("ai ии", "all"), ("python", "113")], bot.ADD_FILTER_TEXT,
+@pytest.mark.parametrize(("pairs", "expected_settings_rows"), [
+    pytest.param([], 0, id="no-filters-only-new-request"),
+    pytest.param([("python", "all")], 2, id="one-filter"),
+    pytest.param([("python", "all"), ("ai ии", "all"), ("python", "113")], 2,
                  id="three-filters"),
 ])
-def test_filters_send_card_per_filter_and_footer(chat, pairs, expected_footer):
+def test_filters_send_card_per_filter_and_settings(chat, pairs, expected_settings_rows):
     # Arrange
     conn, context = chat
-    _save(conn, *pairs, active=pairs[0] if pairs else None)
+    _save(conn, *pairs)
     # Act
     asyncio.run(bot._send_filter_cards(context, CHAT_ID))
     # Assert
-    texts = _sent_texts(context)
-    assert len(texts) == len(pairs) + 1, f"ожидалась карточка на фильтр и подвал: {texts}"
-    assert texts[-1] == expected_footer, texts
+    calls = context.bot.send_message.await_args_list
+    assert len(calls) == len(pairs) + 1, f"ожидалась карточка на фильтр и настройки: {calls}"
+    for call in calls[:-1]:
+        actions = [bot._parse_card_cb(data)[0] for data in _callbacks(call.kwargs["reply_markup"])]
+        assert actions == FULL_CARD_ACTIONS, f"у фильтра неполный набор кнопок: {actions}"
+    footer = _callbacks(calls[-1].kwargs["reply_markup"])
+    assert footer[-1] == "text:custom", footer
+    assert len(footer) - 1 == 3 * expected_settings_rows, f"настройки в подвале: {footer}"
     cards = context.chat_data[bot.CARD_CHAT_KEY]["cards"]
     assert set(cards) == {bot._saved_filter_token(*pair) for pair in pairs}, cards
-    active_cards = [text for text in texts if text.startswith("▶️")]
-    assert len(active_cards) == (1 if pairs else 0), f"активных карточек: {active_cards}"
 
 
 def test_reopening_filters_deletes_previous_cards(chat):
     # Arrange
     conn, context = chat
-    _save(conn, ("python", "all"), ("golang", "113"), active=("python", "all"))
+    _save(conn, ("python", "all"), ("golang", "113"))
     asyncio.run(bot._send_filter_cards(context, CHAT_ID))
     first_ids = [*context.chat_data[bot.CARD_CHAT_KEY]["cards"].values(),
                  context.chat_data[bot.CARD_CHAT_KEY]["footer"]]
@@ -153,62 +137,51 @@ def test_reopening_filters_deletes_previous_cards(chat):
     assert deleted == sorted(first_ids), f"удалены не прежние карточки: {deleted}"
 
 
-@pytest.mark.parametrize("action", ["top", "vacs", "trend", "diff", "collect"])
-def test_card_action_activates_own_filter_then_runs(chat, monkeypatch, action):
+@pytest.mark.parametrize("action", ["top", "vacs", "trend", "diff", "collect", "relm"])
+def test_card_action_runs_for_its_own_filter(chat, monkeypatch, action):
     # Arrange
     conn, context = chat
-    _save(conn, ("python", "all"), ("golang", "113"), active=("python", "all"))
+    _save(conn, ("python", "all"), ("golang", "113"))
+    storage.set_chat_state(conn, CHAT_ID, period_days=60, top_n=10)
     ran = []
     monkeypatch.setattr(bot, "_run_card_action", AsyncMock(
-        side_effect=lambda ctx, chat_id, name: ran.append((name, _state(conn)["query_text"]))))
+        side_effect=lambda ctx, chat_id, name, view: ran.append((name, view))))
     # Act
     _press(context, bot._card_cb(action, "golang", "113"))
     # Assert
-    assert ran == [(action, "golang")], f"действие выполнено не по фильтру карточки: {ran}"
-    assert str(_state(conn)["area"]) == "113", _state(conn)
+    assert len(ran) == 1, ran
+    name, view = ran[0]
+    assert (name, view["query_text"], view["area"]) == (action, "golang", "113"), ran
+    assert (view["period_days"], view["top_n"]) == (60, 10), "не применены общие настройки"
 
 
-@pytest.mark.parametrize(("action", "arg", "field", "expected"), [
-    pytest.param("period", "60", "period_days", 60, id="period-60"),
-    pytest.param("period", "90", "period_days", 90, id="period-90"),
-    pytest.param("period", "45", "period_days", 30, id="period-unknown-ignored"),
-    pytest.param("topn", "10", "top_n", 10, id="top-10"),
-    pytest.param("topn", "30", "top_n", 30, id="top-30"),
-    pytest.param("topn", "x", "top_n", 15, id="top-garbage-ignored"),
-    pytest.param("topn", None, "top_n", 15, id="top-missing-ignored"),
+@pytest.mark.parametrize(("data", "field", "expected"), [
+    pytest.param("set:period:60", "period_days", 60, id="period-60"),
+    pytest.param("set:period:90", "period_days", 90, id="period-90"),
+    pytest.param("set:period:45", "period_days", 30, id="period-unknown-ignored"),
+    pytest.param("set:topn:10", "top_n", 10, id="top-10"),
+    pytest.param("set:topn:30", "top_n", 30, id="top-30"),
+    pytest.param("set:topn:x", "top_n", 15, id="top-garbage-ignored"),
+    pytest.param("set:topn", "top_n", 15, id="top-missing-ignored"),
+    pytest.param("set:other:10", "top_n", 15, id="unknown-field-ignored"),
 ])
-def test_card_settings_change_shared_state(chat, action, arg, field, expected):
+def test_settings_buttons_change_shared_state(chat, data, field, expected):
     # Arrange
     conn, context = chat
-    _save(conn, ("python", "all"), active=("python", "all"))
+    _save(conn, ("python", "all"))
     # Act
-    _press(context, bot._card_cb(action, "python", "all", arg))
+    callback = _press(context, data)
     # Assert
     assert _state(conn)[field] == expected, f"{field}: {_state(conn)[field]}"
-
-
-def test_switching_active_rerenders_previous_card(chat):
-    # Arrange
-    conn, context = chat
-    _save(conn, ("python", "all"), ("golang", "113"), active=("python", "all"))
-    asyncio.run(bot._send_filter_cards(context, CHAT_ID))
-    cards = context.chat_data[bot.CARD_CHAT_KEY]["cards"]
-    python_id = cards[bot._saved_filter_token("python", "all")]
-    golang_id = cards[bot._saved_filter_token("golang", "113")]
-    # Act
-    _press(context, bot._card_cb("use", "golang", "113"), message_id=golang_id)
-    # Assert
-    edits = {call.kwargs["message_id"]: call.kwargs["text"]
-             for call in context.bot.edit_message_text.await_args_list}
-    assert edits[golang_id].startswith("▶️ Активный фильтр"), edits
-    assert edits[python_id].startswith("Фильтр\n"), edits
-    assert _state(conn)["query_text"] == "golang", _state(conn)
+    changed = expected != bot.STATE_DEFAULTS[field]
+    assert callback.edit_message_reply_markup.await_count == int(changed), (
+        "клавиатура настроек должна обновляться только при смене значения")
 
 
 def test_delete_asks_confirmation_first(chat):
     # Arrange
     conn, context = chat
-    _save(conn, ("python", "all"), active=("python", "all"))
+    _save(conn, ("python", "all"))
     # Act
     callback = _press(context, bot._card_cb("del", "python", "all"))
     # Assert
@@ -218,36 +191,38 @@ def test_delete_asks_confirmation_first(chat):
     assert storage.user_saved_filters(conn, CHAT_ID) == [("python", "all")], "удалено без подтверждения"
 
 
-@pytest.mark.parametrize(("deleted", "expected_active"), [
-    pytest.param(("golang", "113"), ("python", "all"), id="inactive-keeps-active"),
-    pytest.param(("python", "all"), ("golang", "113"), id="active-selects-remaining"),
-])
-def test_confirmed_delete_removes_filter_and_resends_cards(chat, deleted, expected_active):
+@pytest.mark.parametrize("deleted", [("golang", "113"), ("python", "all")])
+def test_confirmed_delete_removes_only_that_filter(chat, deleted):
     # Arrange
     conn, context = chat
-    _save(conn, ("python", "all"), ("golang", "113"), active=("python", "all"))
+    _save(conn, ("python", "all"), ("golang", "113"))
     # Act
     _press(context, bot._card_cb("delok", *deleted), message_id=7)
     # Assert
-    assert deleted not in storage.user_saved_filters(conn, CHAT_ID), "фильтр не удалён"
-    state = _state(conn)
-    assert (state["query_text"], str(state["area"])) == expected_active, state
+    remaining = storage.user_saved_filters(conn, CHAT_ID)
+    assert deleted not in remaining and len(remaining) == 1, remaining
     assert 7 in context.bot.delete_messages.await_args.args[1], "старая карточка не удалена"
     assert len(_sent_texts(context)) == 2, _sent_texts(context)
 
 
-def test_region_on_card_moves_filter_and_resends_cards(chat, monkeypatch):
+@pytest.mark.parametrize(("existing", "expected_saved", "expected_notice"), [
+    pytest.param([("python", "all")], [("python", "113")], None, id="moves-filter"),
+    pytest.param([("python", "all"), ("python", "113")], [("python", "all"), ("python", "113")],
+                 "Фильтр «python» · Россия уже есть.", id="target-exists"),
+])
+def test_region_on_card_moves_filter(chat, monkeypatch, existing, expected_saved, expected_notice):
     # Arrange
     conn, context = chat
-    _save(conn, ("python", "all"), active=("python", "all"))
+    _save(conn, *existing)
     monkeypatch.setattr(bot, "_wake_workers", lambda ctx: None)
     # Act
     _press(context, bot._card_cb("area", "python", "all", "113"))
     # Assert
-    assert storage.user_saved_filters(conn, CHAT_ID) == [("python", "113")], (
+    assert storage.user_saved_filters(conn, CHAT_ID) == expected_saved, (
         storage.user_saved_filters(conn, CHAT_ID))
-    assert _sent_texts(context)[0].startswith("▶️ Активный фильтр\n🔍 python · Россия"), (
-        _sent_texts(context))
+    texts = _sent_texts(context)
+    assert (texts[0] == expected_notice) if expected_notice else texts[0].startswith(
+        "🔍 python · Россия"), texts
 
 
 @pytest.mark.parametrize("data", [
@@ -255,31 +230,104 @@ def test_region_on_card_moves_filter_and_resends_cards(chat, monkeypatch):
     pytest.param("fc:top", id="truncated"),
     pytest.param("fc:top:deadbeef:1:2", id="too-long"),
 ])
-def test_stale_card_button_resends_current_cards(chat, monkeypatch, data):
+def test_stale_card_button_resends_cards_and_keeps_pressed_message(chat, monkeypatch, data):
     # Arrange
     conn, context = chat
-    _save(conn, ("python", "all"), active=("python", "all"))
+    _save(conn, ("python", "all"))
     monkeypatch.setattr(bot, "_run_card_action", AsyncMock())
     # Act
-    _press(context, data)
+    _press(context, data, message_id=7)
     # Assert
     bot._run_card_action.assert_not_awaited()
     assert _sent_texts(context)[0].startswith("Этот фильтр уже удалён"), _sent_texts(context)
-    assert _state(conn)["query_text"] == "python", "устаревшая кнопка сменила активный фильтр"
+    assert not context.bot.delete_messages.await_count, "удалено сообщение с результатом"
+
+
+@pytest.mark.parametrize("action", ["use", "show", "period", "topn"])
+def test_old_card_buttons_rerender_card(chat, action):
+    # Arrange
+    conn, context = chat
+    _save(conn, ("python", "all"))
+    # Act
+    callback = _press(context, bot._card_cb(action, "python", "all", "60"))
+    # Assert
+    kwargs = callback.edit_message_text.await_args.kwargs
+    assert kwargs["text"].startswith("🔍 python · Весь мир"), kwargs
+    assert _state(conn)["period_days"] == 30, "кнопка старой карточки изменила настройки"
 
 
 @pytest.mark.parametrize("data", [
     "flt", "track", "delete_filter", "edit_area", "saved:0:abcd1234", "move:113",
-    "area:all", "period:60", "topn:10",
+    "area:all", "period:60", "topn:10", "top", "vacs", "trend", "diff", "collect",
+    "re_llm", "home",
 ])
-def test_old_filter_menu_buttons_open_cards(chat, data):
+def test_old_menu_buttons_open_cards_without_side_effects(chat, monkeypatch, data):
     # Arrange
     conn, context = chat
-    _save(conn, ("python", "all"), active=("python", "all"))
+    _save(conn, ("python", "all"))
+    monkeypatch.setattr(bot, "_submit", AsyncMock())
     # Act
     _press(context, data)
     # Assert
     texts = _sent_texts(context)
-    assert texts[-1] == bot.ADD_FILTER_TEXT, f"не прислан актуальный набор карточек: {texts}"
-    assert any(text.startswith("▶️ Активный фильтр") for text in texts), texts
+    assert any(text.startswith("🔍 python · Весь мир") for text in texts), texts
+    bot._submit.assert_not_awaited()
     assert _state(conn)["period_days"] == 30, "старая кнопка изменила настройки"
+
+
+@pytest.mark.parametrize("button", [*bot.LEGACY_REPLY_BUTTONS[:-1]])
+def test_old_bottom_buttons_replace_keyboard_and_open_cards(chat, button):
+    # Arrange
+    conn, context = chat
+    _save(conn, ("python", "all"))
+    update = SimpleNamespace(message=SimpleNamespace(text=button),
+                             effective_chat=SimpleNamespace(id=CHAT_ID), effective_user=None)
+    # Act
+    asyncio.run(bot.on_reply_button(update, context))
+    # Assert
+    first = context.bot.send_message.await_args_list[0]
+    keyboard = [b for row in first.kwargs["reply_markup"].keyboard for b in row]
+    assert first.args[1] == bot.CARDS_HINT, first
+    assert [b.text for b in keyboard] == ["⚙️ Фильтры", "ℹ️ Статус"], keyboard
+    assert _sent_texts(context)[1].startswith("🔍 python · Весь мир"), _sent_texts(context)
+
+
+def test_status_lists_every_filter(chat):
+    # Arrange
+    conn, context = chat
+    _save(conn, ("python", "all"), ("golang", "113"))
+    storage.write_snapshot(conn, {"query_text": "python", "area": "all", "method": "llm"},
+                           {"n": 3, "df": {}, "source": {}, "cooccur": {}}, [])
+    update = SimpleNamespace(effective_chat=SimpleNamespace(id=CHAT_ID), effective_user=None,
+                             message=SimpleNamespace(text="ℹ️ Статус"))
+    # Act
+    asyncio.run(bot.cmd_status(update, context))
+    # Assert
+    text = "\n".join(_sent_texts(context))
+    assert "Фильтры (2):" in text, text
+    assert "🔍 python / Весь мир" in text and "🔍 golang / Россия" in text, text
+    assert "анализ: llm" in text, text
+    assert "данных пока нет" in text, text
+    assert "активный" not in text.lower(), text
+
+
+@pytest.mark.parametrize("chat_state_query", ["", "python", "golang"])
+def test_finished_collect_sends_top_to_every_requester(chat, chat_state_query):
+    # Arrange
+    conn, context = chat
+    _save(conn, ("python", "all"), ("golang", "113"))
+    storage.set_chat_state(conn, CHAT_ID, query_text=chat_state_query)
+    job_id, _, _ = jobs.enqueue(conn, "collect", "python", "all", 100, "llm", CHAT_ID)
+    run_id = storage.write_snapshot(conn, {"query_text": "python", "area": "all", "method": "llm"},
+                                    {"n": 1, "df": {"Git": 1}, "source": {}, "cooccur": {}}, [])
+    app = SimpleNamespace(bot_data={"conn": conn}, bot=context.bot)
+    job = {"job_id": job_id, "kind": "collect", "query_text": "python", "area": "all"}
+    # Act
+    asyncio.run(bot._announce_result(app, job, {"status": "ok", "method": "llm", "n": 1,
+                                                "new": 1, "reused": 0, "run_id": run_id}))
+    # Assert
+    last = context.bot.send_message.await_args_list[-1]
+    assert "Топ требований: python / Весь мир" in last.args[1], last
+    callbacks = _callbacks(last.kwargs["reply_markup"])
+    assert bot._card_cb("top", "python", "all") in callbacks, (
+        f"кнопки под топом не привязаны к его фильтру: {callbacks}")

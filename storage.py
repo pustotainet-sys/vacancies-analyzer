@@ -384,6 +384,11 @@ def latest_ok_snapshot(conn, query_text, area):
             "ORDER BY ts_utc DESC LIMIT 1", (query_text, str(area))).fetchone()
 
 
+def get_snapshot(conn, run_id):
+    with _LOCK:
+        return conn.execute("SELECT * FROM snapshots WHERE run_id=?", (run_id,)).fetchone()
+
+
 def previous_ok_snapshot(conn, query_text, area, before_run_id):
     with _LOCK:
         return conn.execute(

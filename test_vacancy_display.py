@@ -71,14 +71,14 @@ def test_list_uses_group_position_and_city_for_singleton(vacancy_chat, monkeypat
     ])
 
     # Act
-    _press(context, chat_id, "vacs")
+    _press(context, chat_id, f"vacr:{run_id}")
 
     # Assert
     message = context.bot.send_message.await_args
     buttons = _buttons(message.kwargs["reply_markup"])
     assert "позиций: 2" in message.args[1], message.args[1]
     assert [button.callback_data for button in buttons] == [
-        f"vacg:{run_id}:1:0", "vac:3", "home",
+        f"vacg:{run_id}:1:0", f"vacd:{run_id}:3", "flt",
     ], buttons
     assert "2 публ." in buttons[0].text, buttons[0]
     assert "Пермь" in buttons[1].text, buttons[1]
@@ -155,3 +155,40 @@ def test_invalid_vacancy_group_callback_offers_to_reopen_the_list(vacancy_chat, 
     assert "Откройте список вакансий заново." in message.args[1], message.args[1]
     assert not callback.edit_message_reply_markup.await_count, (
         "испорченная кнопка не должна менять клавиатуру")
+
+
+@pytest.mark.parametrize(("data", "expected_back"), [
+    pytest.param("vacd:{run_id}:1", "vacr:{run_id}", id="from-list-returns-to-list"),
+    pytest.param("vac:1", "flt", id="old-button-leads-to-filters"),
+    pytest.param("vacd:bad:1", "flt", id="broken-run-id"),
+])
+def test_vacancy_detail_back_button_knows_its_list(vacancy_chat, data, expected_back):
+    # Arrange
+    conn, chat_id, context = vacancy_chat
+    run_id = _write_snapshot(conn, [_vacancy(1, "Казань")])
+    # Act
+    _press(context, chat_id, data.format(run_id=run_id))
+    # Assert
+    message = context.bot.send_message.await_args
+    back = _buttons(message.kwargs["reply_markup"])[-1].callback_data
+    assert back == expected_back.format(run_id=run_id), back
+
+
+@pytest.mark.parametrize("data", [
+    pytest.param("vacr:999", id="missing-run"),
+    pytest.param("vacr:abc", id="garbage"),
+    pytest.param("vacr:" + "9" * 30, id="huge-number"),
+])
+def test_back_to_list_for_unknown_snapshot_opens_filters(vacancy_chat, data):
+    # Arrange
+    conn, chat_id, context = vacancy_chat
+    context.chat_data = {}
+    context.bot.send_message = AsyncMock(return_value=SimpleNamespace(message_id=1))
+    context.bot.delete_messages = AsyncMock()
+    # Act
+    _press(context, chat_id, data)
+    # Assert
+    texts = [call.args[1] if len(call.args) > 1 else call.kwargs["text"]
+             for call in context.bot.send_message.await_args_list]
+    assert texts[0] == "Снимок не найден — откройте вакансии из фильтра.", texts
+    assert texts[1].startswith("🔍 агентные системы · Весь мир"), texts

@@ -327,12 +327,15 @@ def test_invite_routes_next_message_to_filter_and_starts_llm_collection(conn, mo
     # Assert
     prompt = ("Давайте настроим новый фильтр для поиска вакансий. "
               "Напишите следующим сообщением ключевые слова для поиска вакансий")
-    assert len(messages) == 6, f"ожидалось 6 ответов, получено {messages}"
+    assert len(messages) == 8, f"ожидалось 8 ответов, получено {messages}"
     assert messages[0] == bot.NEED_INVITE, messages
     assert messages[1].startswith("Код не найден."), messages
     assert messages[2] == prompt, f"неверный ответ после инвайта: {messages[2]}"
-    assert messages[3] == messages[5] == "Сохранённые фильтры отслеживаются автоматически.", messages
+    assert messages[3] == messages[7] == "Сохранённые фильтры отслеживаются автоматически.", messages
     assert "Сбор вакансий и анализ требований поставлены в очередь." in messages[4], messages
+    assert messages[5].startswith("▶️ Активный фильтр\n🔍 golang backend ·"), (
+        f"после создания фильтра не пришла его карточка: {messages[5]}")
+    assert messages[6] == bot.ADD_FILTER_TEXT, messages
     assert all("Анализ требований вакансий hh.ru.\nВыберите действие:" not in text
                for text in messages), messages
     pair = ("golang backend", bot.DEFAULT_AREA)
@@ -447,71 +450,6 @@ def test_subscribers_exclude_system_and_other_queries(conn):
     subscribers = jobs.subscribers(conn, "python", "113")
     # Assert
     assert sorted(subscribers) == [1, 2], f"ожидались чаты 1 и 2, получены {subscribers}"
-
-
-def test_saved_filters_are_buttons_with_selected_pair(conn):
-    # Arrange
-    import bot
-    storage.save_filter(conn, 1, "python", "113")
-    storage.save_filter(conn, 1, "golang", "1")
-    state = {"query_text": "golang", "area": "1", "period_days": 30, "top_n": 15}
-    # Act
-    keyboard = bot.filter_kb(state, storage.user_saved_filters(conn, 1))
-    buttons = [button for row in keyboard.inline_keyboard for button in row]
-    saved = [button for button in buttons if button.callback_data.startswith("saved:")]
-    # Assert
-    assert len(saved) == 2, f"ожидались две кнопки, получено {len(saved)}"
-    assert saved[1].text.startswith("• golang /"), (
-        f"активная пара не отмечена: {saved[1].text}")
-    assert saved[1].callback_data.endswith(bot._saved_filter_token("golang", "1")), (
-        f"неверная привязка кнопки: {saved[1].callback_data}")
-    query_buttons = keyboard.inline_keyboard[3]
-    assert query_buttons[0].text == "✏️ golang", query_buttons
-    assert query_buttons[0].callback_data == "edit_filter", query_buttons
-    assert any(button.callback_data == "text:custom" for button in buttons), (
-        "после выбора существующего фильтра пропала возможность создать новый")
-    assert not any(button.callback_data == "track" for button in buttons), (
-        "в фильтрах осталась кнопка отслеживания")
-    assert not any("Отслеживать" in button.text for row in bot.reply_kb(1).keyboard
-                   for button in row), "кнопка отслеживания осталась в нижней клавиатуре"
-
-
-def test_legacy_inline_tracking_button_refreshes_previous_keyboard(conn):
-    # Arrange
-    import bot
-
-    chat_id = 1
-    storage.register_user(conn, chat_id)
-    storage.save_filter(conn, chat_id, "golang", "113")
-    storage.get_chat_state(conn, chat_id, bot.STATE_DEFAULTS)
-    storage.set_chat_state(conn, chat_id, query_text="golang", area="113")
-    callback = SimpleNamespace(data="track", message=SimpleNamespace(chat=SimpleNamespace(id=chat_id)),
-                               answer=AsyncMock(), edit_message_reply_markup=AsyncMock())
-    update = SimpleNamespace(callback_query=callback, effective_user=None)
-    context = SimpleNamespace(application=SimpleNamespace(bot_data={"conn": conn}))
-
-    # Act
-    asyncio.run(bot.on_callback(update, context))
-
-    # Assert
-    keyboard = callback.edit_message_reply_markup.await_args.kwargs["reply_markup"]
-    assert all(button.callback_data != "track" for row in keyboard.inline_keyboard
-               for button in row), "старое меню по-прежнему позволяет отключить отслеживание"
-    assert jobs.user_tracked(conn, chat_id) == [("golang", "113")], "отслеживание отключилось"
-
-
-def test_new_user_has_no_default_filter():
-    # Arrange
-    import bot
-    state = dict(bot.STATE_DEFAULTS)
-    # Act
-    keyboard = bot.filter_kb(state)
-    # Assert
-    buttons = [button for row in keyboard.inline_keyboard for button in row]
-    assert state["query_text"] == "", state
-    assert not any("python" in button.text.lower() for button in buttons), buttons
-    assert not any(button.callback_data in ("track", "delete_filter") for button in buttons), buttons
-    assert any(button.callback_data == "text:custom" for button in buttons), buttons
 
 
 def test_old_unsaved_default_is_cleared_on_startup(conn):
@@ -642,21 +580,6 @@ def test_region_button_selects_existing_pair_instead_of_merging(conn):
         "существующие разные пары должны сохраниться")
 
 
-def test_filter_region_buttons_only_offer_world_and_russia():
-    # Arrange
-    import bot
-    state = {"query_text": "python", "area": "all", "period_days": 30, "top_n": 15}
-    # Act
-    keyboard = bot.filter_kb(state)
-    regions = keyboard.inline_keyboard[0]
-    edit_regions = bot._edit_area_kb().inline_keyboard[0]
-    # Assert
-    assert [(button.text, button.callback_data) for button in regions] == [
-        ("• Весь мир", "area:all"), ("Россия", "area:113")], regions
-    assert [button.callback_data for button in edit_regions] == ["move:all", "move:113"], (
-        edit_regions)
-
-
 @pytest.mark.parametrize(("area", "expected_area"), [
     pytest.param("all", None, id="world-omits-area"),
     pytest.param("113", "113", id="russia-sets-area"),
@@ -771,19 +694,6 @@ def test_saved_filter_remains_after_untrack(conn):
     # Assert
     assert storage.user_saved_filters(conn, 1) == [("golang", "1")], (
         "снятие отслеживания удалило сохранённый фильтр")
-
-
-def test_stale_saved_filter_button_cannot_select_other_pair():
-    # Arrange
-    import bot
-    before = [("python", "113"), ("golang", "1")]
-    callback_data = f"saved:1:{bot._saved_filter_token('golang', '1')}"
-    # Act
-    selected = bot._resolve_saved_filter(before, callback_data)
-    stale = bot._resolve_saved_filter([("python", "113"), ("rust", "1")], callback_data)
-    # Assert
-    assert selected == ("golang", "1"), f"не выбрана нужная пара: {selected}"
-    assert stale is None, f"устаревшая кнопка выбрала чужую пару: {stale}"
 
 
 def test_existing_tracked_filters_migrate_to_saved(tmp_path):

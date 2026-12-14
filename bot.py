@@ -24,6 +24,7 @@ envfile.load()  # .env -> os.environ ДО чтения параметров мо
 
 from telegram import (BotCommand, BotCommandScopeChat, InlineKeyboardButton,
                       InlineKeyboardMarkup, ReplyKeyboardMarkup, Update)
+from telegram.error import TelegramError
 from telegram.ext import (AIORateLimiter, Application, CallbackQueryHandler,
                           CommandHandler, ContextTypes, ConversationHandler,
                           MessageHandler, filters)
@@ -409,58 +410,94 @@ def _saved_filter_token(query, area):
     return hashlib.blake2s(f"{query}\0{area}".encode(), digest_size=4).hexdigest()
 
 
-def _resolve_saved_filter(saved_filters, callback_data):
-    try:
-        _, index_text, token = callback_data.split(":", 2)
-        if not index_text.isdecimal():
-            return None
-        query, area = saved_filters[int(index_text)]
-    except (ValueError, IndexError):
+def _filter_by_token(saved_filters, token):
+    """Найти сохранённую пару по токену кнопки; None — фильтр удалён или изменён."""
+    return next((pair for pair in saved_filters if _saved_filter_token(*pair) == token), None)
+
+
+# Карточка фильтра: отдельное сообщение на каждый сохранённый фильтр. Кнопки несут
+# токен своей пары, поэтому нажатие в старой карточке действует на её фильтр, а не
+# на тот, что выбран сейчас.
+CARD_PREFIX = "fc"
+CARD_ACTIONS = ("top", "vacs", "trend", "diff", "collect")
+CARD_CHAT_KEY = "filter_cards"  # chat_data: {"cards": {token: message_id}, "footer": message_id}
+AREA_CHOICES = (("all", "Весь мир"), ("113", "Россия"))
+PERIOD_CHOICES = (30, 60, 90)
+TOP_N_CHOICES = (10, 15, 30)
+CARD_DELETE_BATCH = 100  # предел deleteMessages в Bot API
+
+
+def _card_cb(action, query, area, arg=None):
+    data = f"{CARD_PREFIX}:{action}:{_saved_filter_token(query, area)}"
+    return data if arg is None else f"{data}:{arg}"
+
+
+def _parse_card_cb(callback_data):
+    """Разобрать fc:<action>:<token>[:<arg>] в (action, token, arg)."""
+    parts = callback_data.split(":")
+    if len(parts) not in (3, 4) or parts[0] != CARD_PREFIX:
         return None
-    return (query, area) if token == _saved_filter_token(query, area) else None
+    return parts[1], parts[2], parts[3] if len(parts) == 4 else None
 
 
-def filter_kb(state, saved_filters=()):
-    a, p, n, q = state["area"], state["period_days"], state["top_n"], state["query_text"]
-    current_saved = (q, str(a)) in saved_filters
-    query_row = []
-    if current_saved:
-        query_row.append(InlineKeyboardButton(f"✏️ {q[:24]}", callback_data="edit_filter"))
-    rows = [
-        [InlineKeyboardButton(_mark(a, "all", "Весь мир"), callback_data="area:all"),
-         InlineKeyboardButton(_mark(a, "113", "Россия"), callback_data="area:113")],
-        [InlineKeyboardButton(_mark(p, 30, "30д"), callback_data="period:30"),
-         InlineKeyboardButton(_mark(p, 60, "60д"), callback_data="period:60"),
-         InlineKeyboardButton(_mark(p, 90, "90д"), callback_data="period:90")],
-        [InlineKeyboardButton(_mark(n, 10, "топ-10"), callback_data="topn:10"),
-         InlineKeyboardButton(_mark(n, 15, "топ-15"), callback_data="topn:15"),
-         InlineKeyboardButton(_mark(n, 30, "топ-30"), callback_data="topn:30")],
-        [InlineKeyboardButton("➕ Новый запрос", callback_data="text:custom")],
-    ]
-    if query_row:
-        rows.insert(3, query_row)
-    for index, (query, area) in enumerate(saved_filters):
-        label = f"{query} / {_area_label(area)}"
-        if q == query and str(a) == str(area):
-            label = "• " + label
-        rows.append([InlineKeyboardButton(
-            label[:60], callback_data=f"saved:{index}:{_saved_filter_token(query, area)}")])
-    if current_saved:
-        rows.append([InlineKeyboardButton("🗑 Удалить текущий фильтр", callback_data="delete_filter")])
-    rows.append([InlineKeyboardButton("⬅️ Назад", callback_data="home")])
-    return InlineKeyboardMarkup(rows)
+def _is_active(state, query, area):
+    return state["query_text"] == query and str(state["area"]) == str(area)
 
 
-def _filter_kb(context, chat_id, state):
-    return filter_kb(state, storage.user_saved_filters(_conn(context), chat_id))
+def filter_card_text(query, area, state, snapshot=None, collect_status=None):
+    active = _is_active(state, query, area)
+    lines = ["▶️ Активный фильтр" if active else "Фильтр",
+             f"🔍 {query} · {_area_label(area)}"]
+    if snapshot is not None:
+        lines.append(f"Данные от {snapshot['ts_msk']} · вакансий: {snapshot['vacancy_count']}")
+    elif collect_status in ("queued", "running"):
+        lines.append("Идёт первый сбор вакансий…")
+    else:
+        lines.append("Данных пока нет — нажмите «⟳ Обновить данные».")
+    if active:
+        lines.append(f"Тренд за {state['period_days']} дн. · топ-{state['top_n']}")
+    return "\n".join(lines)
 
 
-def _edit_area_kb():
+def filter_card_kb(query, area, state):
+    if not _is_active(state, query, area):
+        return InlineKeyboardMarkup([
+            [InlineKeyboardButton("✅ Сделать активным", callback_data=_card_cb("use", query, area))],
+            [InlineKeyboardButton("✏️ Переименовать", callback_data=_card_cb("edit", query, area)),
+             InlineKeyboardButton("🗑 Удалить", callback_data=_card_cb("del", query, area))],
+        ])
     return InlineKeyboardMarkup([
-        [InlineKeyboardButton("Весь мир", callback_data="move:all"),
-         InlineKeyboardButton("Россия", callback_data="move:113")],
-        [InlineKeyboardButton("⬅️ Назад", callback_data="flt")],
+        [InlineKeyboardButton("📊 Топ", callback_data=_card_cb("top", query, area)),
+         InlineKeyboardButton("📋 Вакансии", callback_data=_card_cb("vacs", query, area))],
+        [InlineKeyboardButton("📈 Тренд", callback_data=_card_cb("trend", query, area)),
+         InlineKeyboardButton("🔁 Изменения", callback_data=_card_cb("diff", query, area))],
+        [InlineKeyboardButton("⟳ Обновить данные", callback_data=_card_cb("collect", query, area))],
+        [InlineKeyboardButton(_mark(area, code, label), callback_data=_card_cb("area", query, area, code))
+         for code, label in AREA_CHOICES],
+        [InlineKeyboardButton(_mark(state["period_days"], days, f"{days}д"),
+                              callback_data=_card_cb("period", query, area, days))
+         for days in PERIOD_CHOICES],
+        [InlineKeyboardButton(_mark(state["top_n"], size, f"топ-{size}"),
+                              callback_data=_card_cb("topn", query, area, size))
+         for size in TOP_N_CHOICES],
+        [InlineKeyboardButton("✏️ Переименовать", callback_data=_card_cb("edit", query, area)),
+         InlineKeyboardButton("🗑 Удалить", callback_data=_card_cb("del", query, area))],
     ])
+
+
+def _confirm_delete_kb(query, area):
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("🗑 Да, удалить", callback_data=_card_cb("delok", query, area)),
+         InlineKeyboardButton("Отмена", callback_data=_card_cb("show", query, area))],
+    ])
+
+
+LEGACY_FILTER_CALLBACKS = ("track", "delete_filter", "edit_area")
+LEGACY_FILTER_PREFIXES = ("saved:", "move:", "area:", "period:", "topn:", "text:")
+
+
+def new_filter_kb():
+    return InlineKeyboardMarkup([[InlineKeyboardButton("➕ Новый запрос", callback_data="text:custom")]])
 
 
 def _automatic_collect_mode():
@@ -517,7 +554,8 @@ def _select_remaining_filter(context, chat_id):
     storage.set_chat_state(conn, chat_id, query_text=query, area=area)
 
 
-FILTER_TEXT = "Фильтры анализа (• — выбрано). Если список пуст, создайте запрос:"
+NO_FILTERS_TEXT = "Фильтров пока нет. Создайте первый запрос:"
+ADD_FILTER_TEXT = "Добавить ещё один фильтр:"
 FIRST_FILTER_PROMPT = ("Давайте настроим новый фильтр для поиска вакансий. "
                        "Напишите следующим сообщением ключевые слова для поиска вакансий")
 
@@ -550,6 +588,122 @@ async def _save_and_collect_filter(context, chat_id, query_text):
         _wake_workers(context)
 
 
+# --- карточки фильтров -------------------------------------------------------
+def _card_messages(context):
+    return context.chat_data.setdefault(CARD_CHAT_KEY, {"cards": {}, "footer": None})
+
+
+def _card_payload(context, query, area, state):
+    conn = _conn(context)
+    snapshot = storage.latest_ok_snapshot(conn, query, area)
+    status = None if snapshot is not None else jobs.collect_status(conn, query, area)
+    return {"text": filter_card_text(query, area, state, snapshot, status),
+            "reply_markup": filter_card_kb(query, area, state)}
+
+
+async def _delete_quietly(bot, chat_id, message_ids):
+    ids = sorted({message_id for message_id in message_ids if message_id is not None})
+    for start in range(0, len(ids), CARD_DELETE_BATCH):
+        try:
+            await bot.delete_messages(chat_id, ids[start:start + CARD_DELETE_BATCH])
+        except TelegramError:
+            pass  # старше 48 ч или уже удалены — останутся в истории, кнопки в них не сломаются
+
+
+async def _send_filter_cards(context, chat_id, extra_message_ids=()):
+    """Прислать по карточке на каждый фильтр; прошлый набор удалить, чтобы чат не засорялся."""
+    tracked = _card_messages(context)
+    await _delete_quietly(context.bot, chat_id,
+                          [*tracked["cards"].values(), tracked["footer"], *extra_message_ids])
+    tracked["cards"], tracked["footer"] = {}, None
+    state = _state(context, chat_id)
+    saved = storage.user_saved_filters(_conn(context), chat_id)
+    for query, area in saved:
+        message = await context.bot.send_message(
+            chat_id, **_card_payload(context, query, area, state))
+        tracked["cards"][_saved_filter_token(query, area)] = message.message_id
+    footer = await context.bot.send_message(
+        chat_id, ADD_FILTER_TEXT if saved else NO_FILTERS_TEXT, reply_markup=new_filter_kb())
+    tracked["footer"] = footer.message_id
+
+
+async def _edit_card(context, chat_id, message_id, query, area, state):
+    try:
+        await context.bot.edit_message_text(
+            chat_id=chat_id, message_id=message_id, **_card_payload(context, query, area, state))
+    except TelegramError:
+        pass  # «message is not modified» или карточку уже удалили — обновлять нечего
+
+
+async def _run_card_action(context, chat_id, action):
+    if action == "top":
+        await _do_top(context, chat_id)
+    elif action == "vacs":
+        await _do_vacancies(context, chat_id)
+    elif action in ("trend", "diff"):
+        await _do_trend(context, chat_id, kind=action)
+    elif action == "collect":
+        state = _state(context, chat_id)
+        await _submit(context, chat_id, "collect", state["query_text"], state["area"])
+
+
+def _choice(arg, choices):
+    return int(arg) if arg is not None and arg.isdecimal() and int(arg) in choices else None
+
+
+async def _on_card_callback(context, chat_id, callback_query):
+    """Нажатие в карточке: сначала фильтр карточки становится активным, затем действие."""
+    conn = _conn(context)
+    pressed_id = callback_query.message.message_id
+    parsed = _parse_card_cb(callback_query.data)
+    saved = storage.user_saved_filters(conn, chat_id)
+    pair = _filter_by_token(saved, parsed[1]) if parsed else None
+    if pair is None:
+        await context.bot.send_message(
+            chat_id, "Этот фильтр уже удалён или изменён — вот актуальный список.")
+        await _send_filter_cards(context, chat_id, [pressed_id])
+        return
+    action, _, arg = parsed
+    query, area = pair
+    if action == "del":
+        await callback_query.edit_message_text(
+            f"Удалить фильтр «{query}» · {_area_label(area)}? Сбор по нему прекратится.",
+            reply_markup=_confirm_delete_kb(query, area))
+        return
+    before = _state(context, chat_id)
+    if action == "delok":
+        storage.delete_filter(conn, chat_id, query, area)
+        if _is_active(before, query, area):
+            _select_remaining_filter(context, chat_id)
+        await _send_filter_cards(context, chat_id, [pressed_id])
+        return
+    if action == "show":
+        await _edit_card(context, chat_id, pressed_id, query, area, before)
+        return
+    if action not in ("use", "area", "period", "topn", *CARD_ACTIONS):
+        return
+    if not _is_active(before, query, area):
+        storage.set_chat_state(conn, chat_id, query_text=query, area=area)
+    if action == "area":
+        if arg in dict(AREA_CHOICES) and arg != str(area):
+            _change_selected_area(context, chat_id, arg)
+            # регион входит в сам фильтр: у пары новый токен, проще пересобрать набор
+            await _send_filter_cards(context, chat_id, [pressed_id])
+            return
+    elif action == "period" and _choice(arg, PERIOD_CHOICES):
+        storage.set_chat_state(conn, chat_id, period_days=_choice(arg, PERIOD_CHOICES))
+    elif action == "topn" and _choice(arg, TOP_N_CHOICES):
+        storage.set_chat_state(conn, chat_id, top_n=_choice(arg, TOP_N_CHOICES))
+    after = _state(context, chat_id)
+    if after != before or action == "use":
+        await _edit_card(context, chat_id, pressed_id, query, area, after)
+        previous = (before["query_text"], str(before["area"]))
+        previous_id = _card_messages(context)["cards"].get(_saved_filter_token(*previous))
+        if previous != pair and previous in saved and previous_id not in (None, pressed_id):
+            await _edit_card(context, chat_id, previous_id, *previous, after)
+    await _run_card_action(context, chat_id, action)
+
+
 async def _send_messages(bot, chat_id, messages, keyboard=None):
     for i, m in enumerate(messages):
         await bot.send_message(chat_id, m, parse_mode="HTML",
@@ -565,7 +719,8 @@ HELP = (
     "📋 Вакансии — список актуальных вакансий, по кнопке — подробности\n"
     "📈 Тренд за месяц — что выросло/упало/появилось/исчезло\n"
     "🔁 Что изменилось — дифф с прошлого сбора\n"
-    "⚙️ Фильтры — регион, период, размер топа, сохранённые запросы\n"
+    "⚙️ Фильтры — карточка на каждый сохранённый запрос; в активной — действия, "
+    "регион, период и размер топа\n"
     "⟳ Загрузить свежие (кнопка) или /refresh — скачать свежие вакансии и пересчитать\n"
     "🧠 Проанализировать заново (LLM) — пересчитать топ по уже загруженным, без hh\n"
     "/reanalyze_llm, /reanalyze_basic — то же командой (LLM или по словарю)\n"
@@ -612,9 +767,7 @@ async def cmd_diff(update, context):
 async def cmd_filters(update, context):
     if not await _pass(update, context):
         return
-    cid = update.effective_chat.id
-    st = _state(context, cid)
-    await update.message.reply_text(FILTER_TEXT, reply_markup=_filter_kb(context, cid, st))
+    await _send_filter_cards(context, update.effective_chat.id)
 
 
 async def cmd_status(update, context):
@@ -864,9 +1017,7 @@ async def on_reply_button(update, context):
     elif action == "status":
         await cmd_status(update, context)
     elif action == "flt":
-        st = _state(context, cid)
-        await context.bot.send_message(cid, FILTER_TEXT,
-                                       reply_markup=_filter_kb(context, cid, st))
+        await _send_filter_cards(context, cid)
     elif action == "admin":
         if not await _admin_only(update, context):
             return ConversationHandler.END
@@ -1012,78 +1163,22 @@ async def on_callback(update, context):
         await _submit(context, cid, "collect", st["query_text"], st["area"])
     elif data == "re_llm":
         await _reanalyze_active(context, cid, mode="llm")
-    elif data == "track":
-        st = _state(context, cid)
-        await q.edit_message_reply_markup(reply_markup=_filter_kb(context, cid, st))
+    elif data.startswith(f"{CARD_PREFIX}:"):
+        await _on_card_callback(context, cid, q)
     elif data.startswith("adm:"):
         await _on_admin_callback(update, context, cid, data[len("adm:"):])
     elif data == "flt":
-        st = _state(context, cid)
-        await q.edit_message_text(FILTER_TEXT,
-                                  reply_markup=_filter_kb(context, cid, st))
+        await _send_filter_cards(context, cid)
     elif data == "home":
         st = _state(context, cid)
         query, area = st["query_text"], _area_label(st["area"])
         text = (f"Активный фильтр: «{query}» / {area}" if query
                 else "Сначала заведите фильтр для вакансий.")
         await q.edit_message_text(text, reply_markup=main_kb())
-    elif data.startswith("saved:"):
-        saved = storage.user_saved_filters(_conn(context), cid)
-        pair = _resolve_saved_filter(saved, data)
-        if pair is None:
-            await q.answer("Список изменился — откройте фильтры заново.", show_alert=True)
-            return
-        query, area = pair
-        storage.set_chat_state(_conn(context), cid, query_text=query, area=area)
-        st = _state(context, cid)
-        await q.edit_message_reply_markup(reply_markup=_filter_kb(context, cid, st))
-    elif data == "delete_filter":
-        st = _state(context, cid)
-        conn = _conn(context)
-        query, area = st["query_text"], str(st["area"])
-        storage.delete_filter(conn, cid, query, area)
-        _select_remaining_filter(context, cid)
-        st = _state(context, cid)
-        await q.edit_message_reply_markup(reply_markup=_filter_kb(context, cid, st))
-    elif data == "edit_area":
-        st = _state(context, cid)
-        pair = (st["query_text"], str(st["area"]))
-        if pair not in storage.user_saved_filters(_conn(context), cid):
-            await q.edit_message_text(FILTER_TEXT,
-                                      reply_markup=_filter_kb(context, cid, st))
-            return
-        await q.edit_message_text(f"Новый регион для «{st['query_text']}»: ",
-                                  reply_markup=_edit_area_kb())
-    elif data.startswith("move:"):
-        st = _state(context, cid)
-        new_area = data.partition(":")[2]
-        if new_area not in ("all", "113"):
-            return
-        status = _rename_saved_filter(context, cid, st["query_text"], st["area"],
-                                      st["query_text"], new_area)
-        if status in ("exists", "missing"):
-            messages = {"exists": "Такой фильтр уже сохранён.",
-                        "missing": "Фильтр уже удалён."}
-            await context.bot.send_message(cid, messages[status])
-        st = _state(context, cid)
-        await q.edit_message_text(FILTER_TEXT, reply_markup=_filter_kb(context, cid, st))
-    elif ":" in data:
-        key, _, val = data.partition(":")
-        field = {"area": "area", "period": "period_days", "topn": "top_n",
-                 "text": "query_text"}.get(key)
-        if field == "query_text":
-            await q.answer("Кнопка устарела. Создайте свой запрос через ➕ Новый запрос.",
-                           show_alert=True)
-            return
-        elif field in ("period_days", "top_n"):
-            storage.set_chat_state(_conn(context), cid, **{field: int(val)})
-        elif field == "area":
-            if val not in ("all", "113"):
-                await context.bot.send_message(cid, "Теперь доступны регионы: Весь мир и Россия.")
-                return
-            _change_selected_area(context, cid, val)
-        st = _state(context, cid)
-        await q.edit_message_reply_markup(reply_markup=_filter_kb(context, cid, st))
+    elif data in LEGACY_FILTER_CALLBACKS or data.startswith(LEGACY_FILTER_PREFIXES):
+        # кнопки старого общего меню фильтров из истории чата
+        await context.bot.send_message(cid, "Меню фильтров обновилось — вот актуальные карточки.")
+        await _send_filter_cards(context, cid, [q.message.message_id])
 
 
 # --- ConversationHandler: свой запрос ---------------------------------------
@@ -1105,10 +1200,16 @@ async def ask_edit_filter(update, context):
         await q.answer("Доступ по приглашению — отправьте /start.", show_alert=True)
         return ConversationHandler.END
     await q.answer()
-    st = _state(context, cid)
-    pair = (st["query_text"], str(st["area"]))
-    if pair not in storage.user_saved_filters(_conn(context), cid):
-        await q.message.reply_text("Выбранный фильтр не сохранён. Создайте новый запрос.")
+    saved = storage.user_saved_filters(_conn(context), cid)
+    parsed = _parse_card_cb(q.data)
+    if parsed is None:  # старая кнопка «✏️» правила выбранный фильтр
+        st = _state(context, cid)
+        pair = (st["query_text"], str(st["area"]))
+        pair = pair if pair in saved else None
+    else:
+        pair = _filter_by_token(saved, parsed[1])
+    if pair is None:
+        await q.message.reply_text("Фильтр уже удалён или изменён. Откройте ⚙️ Фильтры заново.")
         return ConversationHandler.END
     context.user_data["editing_filter"] = pair
     await q.message.reply_text(f"Отправьте исправленный запрос вместо «{pair[0]}». "
@@ -1125,6 +1226,7 @@ async def save_custom(update, context):
         await update.message.reply_text("Напишите ключевые слова для поиска вакансий или /cancel.")
         return AWAIT_TEXT
     await _save_and_collect_filter(context, cid, text)
+    await _send_filter_cards(context, cid)
     return ConversationHandler.END
 
 
@@ -1147,16 +1249,14 @@ async def save_edit_filter(update, context):
         return AWAIT_EDIT
     context.user_data.pop("editing_filter", None)
     if status == "missing":
-        await update.message.reply_text("Фильтр уже удалён. Откройте список заново.",
-                                        reply_markup=main_kb())
+        await update.message.reply_text("Фильтр уже удалён.")
     elif status == "renamed":
         await update.message.reply_text(
             f"Фильтр исправлен: «{text}» / {_area_label(area)}. "
-            "Сбор вакансий по новому фильтру поставлен в очередь.",
-            reply_markup=main_kb())
+            "Сбор вакансий по новому фильтру поставлен в очередь.")
     else:
-        await update.message.reply_text("Ключевые слова остались прежними.",
-                                        reply_markup=main_kb())
+        await update.message.reply_text("Ключевые слова остались прежними.")
+    await _send_filter_cards(context, cid)
     return ConversationHandler.END
 
 
